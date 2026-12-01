@@ -819,8 +819,14 @@ class SpeculativeConfig:
             "NemotronH_Super_Omni_Reasoning_V3",
             "NemotronH_Omni_Reasoning_V3",
         ):
-            # Promote VLM's text_config so MTP detection below fires correctly
-            hf_config = hf_config.text_config
+            # Some Omni checkpoints store the text model's quantization at the root.
+            quantization_config = getattr(hf_config, "quantization_config", None)
+            hf_config = copy.deepcopy(hf_config.text_config)
+            if (
+                quantization_config is not None
+                and getattr(hf_config, "quantization_config", None) is None
+            ):
+                hf_config.quantization_config = copy.deepcopy(quantization_config)
 
         if (
             hf_config.model_type in {"nemotron_h", "nemotron_h_puzzle"}

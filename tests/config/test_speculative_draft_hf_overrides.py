@@ -47,6 +47,43 @@ def test_none_overrides_fall_back_to_arch_mapping():
     assert composed is SpeculativeConfig.hf_config_override
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("architecture", "text_model_type"),
+    [
+        ("NemotronH_Omni_Reasoning_V3", "nemotron_h_puzzle"),
+        ("NemotronH_Super_Omni_Reasoning_V3", "nemotron_h"),
+    ],
+)
+@pytest.mark.parametrize("has_text_quantization", [False, True])
+def test_nemotron_omni_mtp_preserves_quantization(
+    architecture, text_model_type, has_text_quantization
+):
+    outer_quant = {"quant_method": "compressed-tensors", "ignore": ["vision_model"]}
+    text = _make_hf_config(model_type=text_model_type, num_nextn_predict_layers=1)
+    if has_text_quantization:
+        text.quantization_config = {"quant_method": "compressed-tensors", "ignore": []}
+    config = _make_hf_config(
+        architectures=[architecture],
+        model_type="nemotron_h_omni",
+        text_config=text,
+        quantization_config=outer_quant,
+    )
+    expected = (
+        config.text_config.quantization_config
+        if has_text_quantization
+        else config.quantization_config
+    )
+
+    draft = SpeculativeConfig.hf_config_override(config)
+
+    assert draft.architectures == ["NemotronHMTPModel"]
+    assert draft.model_type == "nemotron_h_mtp"
+    assert config.text_config.model_type == text_model_type
+    assert draft.quantization_config == expected
+    assert draft.quantization_config["ignore"] is not expected["ignore"]
+
+
 def _make_speculative_config(
     hf_kwargs: dict, architecture: str, **speculative_kwargs
 ) -> SpeculativeConfig:

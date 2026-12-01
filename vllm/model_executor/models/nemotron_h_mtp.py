@@ -38,6 +38,7 @@ from vllm.sequence import IntermediateTensors
 from .interfaces import SupportsPP, SupportsQuant
 from .nemotron_h import (
     NemotronHAttentionDecoderLayer,
+    NemotronHMoE,
     NemotronHMoEDecoderLayer,
 )
 
@@ -358,13 +359,6 @@ class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant):
         # Needed for load_weights mapping
         self.mtp_start_layer_idx = config.num_hidden_layers
 
-        # EPLB config for experts
-        self.num_redundant_experts = 0
-        if vllm_config.parallel_config and vllm_config.parallel_config.eplb_config:
-            self.num_redundant_experts = (
-                vllm_config.parallel_config.eplb_config.num_redundant_experts
-            )
-
         # MTP predictor
         self.model = NemotronHMultiTokenPredictor(
             vllm_config=vllm_config,
@@ -440,19 +434,19 @@ class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant):
             ("qkv_proj", "v_proj", "v"),
         ]
 
-        expert_params_mapping = []
-        num_experts = getattr(self.config, "n_routed_experts", None)
-        if getattr(self.config, "model_type", None) == "nemotron_h_puzzle":
-            num_experts = self.config.mtp_n_routed_experts
-        if num_experts is not None:
-            expert_params_mapping = fused_moe_make_expert_params_mapping(
-                self,
+        # Puzzle checkpoints can specify the logical expert count per layer.
+        expert_mapping_by_mixer = {
+            name: fused_moe_make_expert_params_mapping(
+                mixer,
                 ckpt_gate_proj_name="up_proj",
                 ckpt_down_proj_name="down_proj",
                 ckpt_up_proj_name=None,  # non-gated MoE
-                num_experts=num_experts,
-                num_redundant_experts=self.num_redundant_experts,
+                num_experts=mixer.n_routed_experts,
+                num_redundant_experts=mixer.n_redundant_experts,
             )
+            for name, mixer in self.named_modules()
+            if isinstance(mixer, NemotronHMoE)
+        }
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
@@ -513,7 +507,8 @@ class NemotronHMTP(nn.Module, SupportsPP, SupportsQuant):
                 continue
 
             is_expert_weight = False
-            for mapping in expert_params_mapping:
+            mixer_name = name.partition(".experts.")[0]
+            for mapping in expert_mapping_by_mixer.get(mixer_name, ()):
                 param_name, weight_name, expert_id, shard_id = mapping
                 # weight_name is like "experts.0.up_proj."
                 if weight_name not in name:
