@@ -201,7 +201,12 @@ def bundle_tcmalloc(build_lib: str) -> None:
 
 class CMakeExtension(Extension):
     def __init__(self, name: str, cmake_lists_dir: str = ".", **kwa) -> None:
-        super().__init__(name, sources=[], py_limited_api=not is_freethreaded(), **kwa)
+        # Py_buffer is only in the limited API from Python 3.11 onward.
+        uses_buffer_api = name in {"vllm.spinloop", "vllm.fs_io_C"}
+        limited_api = not is_freethreaded() and (
+            sys.version_info >= (3, 11) or not uses_buffer_api
+        )
+        super().__init__(name, sources=[], py_limited_api=limited_api, **kwa)
         self.cmake_lists_dir = os.path.abspath(cmake_lists_dir)
 
 
@@ -1268,6 +1273,22 @@ def _no_device() -> bool:
     return VLLM_TARGET_DEVICE == "empty"
 
 
+def _is_pascal_only_build() -> bool:
+    """Match the Pascal-only architecture filter used by CMake."""
+    requested = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()
+    if requested and requested != "Auto":
+        archs = requested.replace(";", " ").split()
+        return bool(archs) and all(
+            arch.removesuffix("+PTX") in {"6.0", "6.1", "Pascal"} for arch in archs
+        )
+
+    devices = range(torch.accelerator.device_count())
+    return bool(devices) and all(
+        torch.cuda.get_device_capability(device) in {(6, 0), (6, 1)}
+        for device in devices
+    )
+
+
 def _is_cuda() -> bool:
     has_cuda = torch.version.cuda is not None
     return VLLM_TARGET_DEVICE == "cuda" and has_cuda and not _is_tpu()
@@ -1488,7 +1509,12 @@ def get_requirements() -> list[str]:
     if _no_device():
         requirements = _read_requirements("common.txt")
     elif _is_cuda():
-        requirements = _read_requirements("cuda.txt")
+        requirement_file = (
+            "pascal-cu122.txt"
+            if torch.version.cuda == "12.2" and _is_pascal_only_build()
+            else "cuda.txt"
+        )
+        requirements = _read_requirements(requirement_file)
         cuda_major, cuda_minor = torch.version.cuda.split(".")
         modified_requirements = []
         for req in requirements:
@@ -1538,7 +1564,7 @@ if not _is_xpu():
 if _is_hip():
     ext_modules.append(CMakeExtension(name="vllm._rocm_C"))
 
-if _is_cuda():
+if _is_cuda() and (USE_PRECOMPILED_EXTENSIONS or not _is_pascal_only_build()):
     ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
     if USE_PRECOMPILED_EXTENSIONS or (
         CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3")

@@ -25,14 +25,7 @@ import hashlib
 import importlib
 from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
 from functools import lru_cache
-from typing import (
-    Annotated,
-    Any,
-    Literal,
-    SupportsIndex,
-    SupportsInt,
-    TypedDict,
-)
+from typing import Annotated, Any, Literal, SupportsIndex, SupportsInt
 
 import numpy as np
 import regex as re
@@ -47,7 +40,7 @@ from transformers.dynamic_module_utils import (
 )
 from transformers.models.qwen2_vl import Qwen2VLImageProcessor
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
-from typing_extensions import Buffer
+from typing_extensions import Buffer, TypedDict
 
 from vllm.compilation.decorators import (
     should_torch_compile_mm_encoder,

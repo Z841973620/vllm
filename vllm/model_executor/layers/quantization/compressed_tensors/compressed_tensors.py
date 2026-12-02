@@ -121,7 +121,8 @@ class CompressedTensorsConfig(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 70
+        # Individual schemes validate their own architecture requirements.
+        return 60
 
     def get_name(self) -> QuantizationMethods:
         return "compressed-tensors"

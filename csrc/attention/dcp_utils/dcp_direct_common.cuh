@@ -55,20 +55,32 @@ __device__ __forceinline__ void multimem_store_release_system(uint32_t* mc_ptr,
 
 __device__ __forceinline__ void store_release_system(uint32_t* ptr,
                                                      uint32_t value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+  // Pascal has no .release qualifier: fence, then a volatile store.
+  __threadfence_system();
+  *reinterpret_cast<volatile uint32_t*>(ptr) = value;
+#else
   uint64_t address = reinterpret_cast<uint64_t>(ptr);
   asm volatile("st.global.release.sys.u32 [%0], %1;"
                :
                : "l"(address), "r"(value)
                : "memory");
+#endif
 }
 
 __device__ __forceinline__ uint32_t load_acquire_system(const uint32_t* ptr) {
   uint32_t value;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+  // Pascal has no .acquire qualifier: volatile load, then a fence.
+  value = *reinterpret_cast<const volatile uint32_t*>(ptr);
+  __threadfence_system();
+#else
   uint64_t address = reinterpret_cast<uint64_t>(ptr);
   asm volatile("ld.global.acquire.sys.u32 %0, [%1];"
                : "=r"(value)
                : "l"(address)
                : "memory");
+#endif
   return value;
 }
 

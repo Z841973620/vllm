@@ -1062,6 +1062,57 @@ def unified_attention(
         or is_batch_invariant
     )
 
+    # Large heads exhaust Pascal shared memory when the generic attention
+    # stages complete FP32 tiles. Other architectures keep their native path.
+    if (
+        head_size in (256, 512)
+        and current_platform.is_cuda()
+        and current_platform.get_device_capability(q.device.index or 0)
+        in ((6, 0), (6, 1))
+        and q.dtype == torch.float16
+        and use_causal
+        and not use_mm_prefix
+        and not (use_td or use_per_seq_causal or use_rswa)
+        and not (use_alibi_slopes or use_qq_bias)
+        and output_scale is None
+        and chunk_lookback == -1
+        and kv_quant_mode == KVQuantMode.NONE
+        and not is_batch_invariant
+    ):
+        _pascal_splitd_attention(
+            q,
+            k,
+            v,
+            out,
+            cu_seqlens_q,
+            max_seqlen_q,
+            seqused_k,
+            block_table,
+            softcap,
+            sinks,
+            softmax_scale,
+            window_size,
+            use_causal,
+            mm_prefix_range,
+            use_mm_prefix,
+            max_mm_ranges,
+            mm_prefix_clamp_sliding_window,
+            total_num_q_blocks,
+            BLOCK_Q,
+            BLOCK_M,
+            num_seqs,
+            num_query_heads,
+            num_queries_per_kv,
+            head_size,
+            head_size_padded,
+            use_3d,
+            num_par_softmax_segments,
+            softmax_segm_output,
+            softmax_segm_max,
+            softmax_segm_expsum,
+        )
+        return
+
     # The kernel signature is the same for 2D and 3D — only the launch
     # grid + a handful of constexpr toggles differ.  Per-token-head scale
     # caches and their strides are passed as ``None`` when the
@@ -1200,3 +1251,230 @@ def unified_attention(
             NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
             USE_FP8=output_scale is not None,
         )
+
+
+def _pascal_splitd_attention(
+    q,
+    k,
+    v,
+    out,
+    cu_seqlens_q,
+    max_seqlen_q,
+    seqused_k,
+    block_table,
+    softcap,
+    sinks,
+    softmax_scale,
+    window_size,
+    use_causal,
+    mm_prefix_range,
+    use_mm_prefix,
+    max_mm_ranges,
+    mm_prefix_clamp_sliding_window,
+    total_num_q_blocks,
+    BLOCK_Q,
+    BLOCK_M,
+    num_seqs,
+    num_query_heads,
+    num_queries_per_kv,
+    head_size,
+    head_size_padded,
+    use_3d,
+    num_par_softmax_segments,
+    softmax_segm_output,
+    softmax_segm_max,
+    softmax_segm_expsum,
+):
+    """Paged FP16 attention for Pascal split-D prefill and single-token decode."""
+    from vllm.v1.attention.ops.pascal_splitd_attention import (
+        TILE_SIZE,
+        kernel_pascal_decode_attention,
+        kernel_splitd_attention,
+    )
+
+    if max_seqlen_q == 1 and sinks is None and not use_mm_prefix and use_causal:
+        # Tile so the (QP, TILE, HEAD) product is <= 16384 fp32 over 4 warps:
+        # Gemma 4 sliding (QP 2, d 256) -> 16, global (QP 8, d 512) -> 4.
+        warps = 4
+        qp = triton.next_power_of_2(num_queries_per_kv)
+        tile = max(1, min(16, 16384 // (qp * head_size_padded)))
+        segs = num_par_softmax_segments if use_3d else 1
+        kernel_pascal_decode_attention[(num_seqs, k.shape[2], segs)](
+            output_ptr=out,
+            query_ptr=q,
+            key_cache_ptr=k,
+            value_cache_ptr=v,
+            block_tables_ptr=block_table,
+            seq_lens_ptr=seqused_k,
+            query_start_loc_ptr=cu_seqlens_q,
+            scale=softmax_scale,
+            softcap=softcap,
+            num_query_heads=num_query_heads,
+            num_queries_per_kv=num_queries_per_kv,
+            QP=qp,
+            block_table_stride=block_table.stride(0),
+            query_stride_0=q.stride(0),
+            query_stride_1=q.stride(1),
+            output_stride_0=out.stride(0),
+            output_stride_1=out.stride(1),
+            BLOCK_SIZE=v.shape[1],
+            TILE=tile,
+            HEAD_SIZE=head_size,
+            HEAD_SIZE_PADDED=head_size_padded,
+            USE_SOFTCAP=(softcap > 0),
+            SLIDING_WINDOW=(1 + window_size[0]),
+            stride_k_cache_0=k.stride(0),
+            stride_k_cache_1=k.stride(1),
+            stride_k_cache_2=k.stride(2),
+            stride_k_cache_3=k.stride(3),
+            stride_v_cache_0=v.stride(0),
+            stride_v_cache_1=v.stride(1),
+            stride_v_cache_2=v.stride(2),
+            stride_v_cache_3=v.stride(3),
+            NUM_SEGMENTS_PER_SEQ=segs,
+            IS_3D=use_3d,
+            segm_output_ptr=softmax_segm_output if use_3d else None,
+            segm_max_ptr=softmax_segm_max if use_3d else None,
+            segm_expsum_ptr=softmax_segm_expsum if use_3d else None,
+            num_warps=warps,
+            num_stages=1,
+        )
+        if use_3d:
+            _reduce_pascal_segments(
+                q,
+                out,
+                softmax_segm_output,
+                softmax_segm_max,
+                softmax_segm_expsum,
+                seqused_k,
+                num_seqs,
+                num_query_heads,
+                block_table,
+                tile,
+                head_size,
+                head_size_padded,
+                cu_seqlens_q,
+                BLOCK_Q,
+                segs,
+            )
+        return
+    tile_sz = TILE_SIZE
+    if head_size_padded <= 256 and not use_3d:
+        # Wider query and key tiles fit shared memory for 256-wide heads.
+        tile_sz = 32
+        BLOCK_M = max(32, triton.next_power_of_2(num_queries_per_kv))
+        BLOCK_Q = BLOCK_M // num_queries_per_kv
+        total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
+    grid: tuple[int, ...]
+    if use_3d:
+        grid = (total_num_q_blocks, k.shape[2], num_par_softmax_segments)
+    else:
+        grid = (total_num_q_blocks, k.shape[2])
+    kernel_splitd_attention[grid](
+        output_ptr=out,
+        query_ptr=q,
+        key_cache_ptr=k,
+        value_cache_ptr=v,
+        sink_ptr=sinks,
+        block_tables_ptr=block_table,
+        seq_lens_ptr=seqused_k,
+        scale=softmax_scale,
+        softcap=softcap,
+        num_query_heads=num_query_heads,
+        num_queries_per_kv=num_queries_per_kv,
+        block_table_stride=block_table.stride(0),
+        query_stride_0=q.stride(0),
+        query_stride_1=q.stride(1),
+        output_stride_0=out.stride(0),
+        output_stride_1=out.stride(1),
+        BLOCK_SIZE=v.shape[1],
+        TILE_SIZE=tile_sz,
+        HEAD_SIZE=head_size,
+        HALF=head_size_padded // 2,
+        USE_SOFTCAP=(softcap > 0),
+        USE_SINKS=(sinks is not None),
+        SLIDING_WINDOW=(1 + window_size[0]),
+        USE_CAUSAL=use_causal,
+        USE_MM_PREFIX=use_mm_prefix,
+        MAX_MM_RANGES=max_mm_ranges,
+        mm_prefix_range_ptr=mm_prefix_range,
+        stride_k_cache_0=k.stride(0),
+        stride_k_cache_1=k.stride(1),
+        stride_k_cache_2=k.stride(2),
+        stride_k_cache_3=k.stride(3),
+        stride_v_cache_0=v.stride(0),
+        stride_v_cache_1=v.stride(1),
+        stride_v_cache_2=v.stride(2),
+        stride_v_cache_3=v.stride(3),
+        query_start_len_ptr=cu_seqlens_q,
+        BLOCK_Q=BLOCK_Q,
+        num_seqs=num_seqs,
+        BLOCK_M=BLOCK_M,
+        NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments if use_3d else 1,
+        IS_3D=use_3d,
+        segm_output_ptr=softmax_segm_output if use_3d else None,
+        segm_max_ptr=softmax_segm_max if use_3d else None,
+        segm_expsum_ptr=softmax_segm_expsum if use_3d else None,
+        MM_PREFIX_CLAMP_SW=mm_prefix_clamp_sliding_window,
+        num_stages=1,
+        # 4 warps needs >255 registers/thread (two 16x256 fp32 accumulators
+        # plus FMA-dot operands) and spills ~10 KB; 16 warps is slower again.
+        num_warps=8,
+    )
+    if use_3d:
+        _reduce_pascal_segments(
+            q,
+            out,
+            softmax_segm_output,
+            softmax_segm_max,
+            softmax_segm_expsum,
+            seqused_k,
+            num_seqs,
+            num_query_heads,
+            block_table,
+            TILE_SIZE,
+            head_size,
+            head_size_padded,
+            cu_seqlens_q,
+            BLOCK_Q,
+            num_par_softmax_segments,
+        )
+
+
+def _reduce_pascal_segments(
+    q,
+    out,
+    segm_output,
+    segm_max,
+    segm_expsum,
+    seqused_k,
+    num_seqs,
+    num_query_heads,
+    block_table,
+    tile,
+    head_size,
+    head_size_padded,
+    cu_seqlens_q,
+    BLOCK_Q,
+    segs,
+):
+    reduce_segments[(q.shape[0], num_query_heads)](
+        output_ptr=out,
+        segm_output_ptr=segm_output,
+        segm_max_ptr=segm_max,
+        segm_expsum_ptr=segm_expsum,
+        seq_lens_ptr=seqused_k,
+        num_seqs=num_seqs,
+        num_query_heads=num_query_heads,
+        out_scale_inv=1.0,
+        output_stride_0=out.stride(0),
+        output_stride_1=out.stride(1),
+        block_table_stride=block_table.stride(0),
+        TILE_SIZE=tile,
+        HEAD_SIZE=head_size,
+        HEAD_SIZE_PADDED=head_size_padded,
+        query_start_len_ptr=cu_seqlens_q,
+        BLOCK_Q=BLOCK_Q,
+        NUM_SEGMENTS_PER_SEQ=segs,
+        USE_FP8=False,
+    )

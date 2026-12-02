@@ -529,6 +529,39 @@ def test_triton_unified_attn(
     )
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or current_platform.get_device_capability() not in ((6, 0), (6, 1)),
+    reason="requires the Pascal split-D attention backend",
+)
+@pytest.mark.parametrize("num_heads", [(12, 2), (8, 1), (4, 1), (6, 1)])
+@pytest.mark.parametrize(
+    "seq_lens,seq_threshold_3D",
+    [
+        ([(1, 31), (0, 17), (1, 47)], 8),  # compact token offsets, segmented decode
+        ([(1, 48), (0, 17), (1, 39)], 0),  # same layout without segment reduction
+        ([(17, 47), (1, 31), (13, 43)], 8),  # GQA-6 crosses partial query tiles
+    ],
+)
+def test_pascal_paged_fp16_attention(
+    num_heads: tuple[int, int],
+    seq_lens: list[tuple[int, int]],
+    seq_threshold_3D: int,
+) -> None:
+    test_triton_unified_attn(
+        seq_lens=seq_lens,
+        num_heads=num_heads,
+        head_size=256,
+        sliding_window=None,
+        dtype=torch.float16,
+        block_size=16,
+        soft_cap=None,
+        num_blocks=32,
+        q_dtype=None,
+        seq_threshold_3D=seq_threshold_3D,
+    )
+
+
 @pytest.mark.parametrize(
     "seq_lens", [[(1, 1328), (5, 18), (129, 463)], [(1, 523), (1, 37), (1, 2011)]]
 )

@@ -53,6 +53,13 @@ pynvml = import_pynvml()
 torch.backends.cuda.enable_cudnn_sdp(False)
 
 
+def _enable_pascal_triton_if_needed(capability: tuple[int, int]) -> None:
+    if capability in ((6, 0), (6, 1)):
+        from vllm.platforms.pascal import enable_pascal_triton
+
+        enable_pascal_triton()
+
+
 @lru_cache(maxsize=8)
 def _cuda_device_count_stateless(cuda_visible_devices: str | None = None) -> int:
     """Get number of CUDA devices, caching based on the value of CUDA_VISIBLE_DEVICES
@@ -91,6 +98,13 @@ def _get_backend_priorities(
 ) -> list[AttentionBackendEnum]:
     """Get backend priorities with lazy import to avoid circular dependency."""
     from vllm.utils.torch_utils import is_quantized_kv_cache
+
+    if not use_mla and device_capability.to_int() in (60, 61):
+        return [
+            AttentionBackendEnum.TRITON_ATTN,
+            AttentionBackendEnum.FLEX_ATTENTION,
+            AttentionBackendEnum.TURBOQUANT,
+        ]
 
     if use_mla:
         if device_capability.major == 10:
@@ -267,6 +281,7 @@ class CudaPlatformBase(Platform):
     def set_device(cls, device: torch.device) -> None:
         """Set the device for the current platform."""
         torch.cuda.set_device(device)
+        _enable_pascal_triton_if_needed(torch.cuda.get_device_capability(device))
         # With this trick we can force the device to be set eagerly
         # see https://github.com/pytorch/pytorch/issues/155668
         # for why and when it is needed
@@ -763,9 +778,10 @@ class NvmlCudaPlatform(CudaPlatformBase):
             physical_device_id = cls.visible_device_id_to_physical_device_id(device_id)
             handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
             major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(handle)
-            return DeviceCapability(major=major, minor=minor)
         except RuntimeError:
             return None
+        _enable_pascal_triton_if_needed((major, minor))
+        return DeviceCapability(major=major, minor=minor)
 
     @classmethod
     def has_device_capability(
@@ -1005,8 +1021,9 @@ class NonNvmlCudaPlatform(CudaPlatformBase):
     @classmethod
     @cache
     def get_device_capability(cls, device_id: int = 0) -> DeviceCapability:
-        major, minor = torch.cuda.get_device_capability(device_id)
-        return DeviceCapability(major=major, minor=minor)
+        capability = torch.cuda.get_device_capability(device_id)
+        _enable_pascal_triton_if_needed(capability)
+        return DeviceCapability(*capability)
 
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:

@@ -1,0 +1,12 @@
+-r common.txt
+
+# Use the matching CUDA 12.2 builds of the PyTorch packages.
+torch==2.13.0
+torchaudio==2.11.0
+torchvision==0.28.0
+torchcodec>=0.14
+
+numba==0.65.0
+flashinfer-python==0.7.0
+apache-tvm-ffi==0.1.11
+nvidia-ml-py

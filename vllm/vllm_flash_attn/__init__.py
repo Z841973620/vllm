@@ -31,10 +31,17 @@ from vllm.vllm_flash_attn.flash_attn_interface import (  # noqa: E402
 )
 
 if not (FA2_AVAILABLE or FA3_AVAILABLE):
-    raise ImportError(
-        "vllm.vllm_flash_attn requires the CUDA flash attention extensions "
-        "(_vllm_fa2_C or _vllm_fa3_C). On ROCm, use upstream flash_attn."
+    from vllm.platforms import current_platform
+
+    # Pascal-only wheels use Triton attention and omit the FA extensions.
+    capability = (
+        current_platform.get_device_capability() if current_platform.is_cuda() else None
     )
+    if capability is None or capability.to_int() not in (60, 61):
+        raise ImportError(
+            "vllm.vllm_flash_attn requires the CUDA flash attention extensions "
+            "(_vllm_fa2_C or _vllm_fa3_C). On ROCm, use upstream flash_attn."
+        )
 
 __all__ = [
     "compile_flash_attn_varlen_func_from_specs",

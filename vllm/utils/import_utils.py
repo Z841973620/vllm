@@ -12,9 +12,10 @@ import os
 import sys
 from functools import cache
 from types import ModuleType
-from typing import Any, Never
+from typing import Any
 
 import regex as re
+from typing_extensions import Never
 
 from vllm.logger import init_logger
 

@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton-based MoE expert implementations."""
 
+from functools import partial
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.model_executor.layers.fused_moe.activation import (
     MoEActivation,
     apply_moe_activation_supported,
@@ -21,6 +24,7 @@ from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
 from vllm.model_executor.layers.fused_moe.fused_moe import (
     _prepare_expert_assignment,
     invoke_fused_moe_triton_kernel,
+    invoke_fused_moe_wna16_cuda_kernel,
     invoke_fused_moe_wna16_triton_kernel,
     try_get_optimal_moe_config,
 )
@@ -624,6 +628,25 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
 class TritonWNA16Experts(TritonExperts):
     @staticmethod
+    def _has_pascal_weight_layout(
+        packed: torch.Tensor, scales: torch.Tensor | None, group_size: int
+    ) -> bool:
+        # The CUDA kernel reads 16 packed bytes at a time and treats scales as
+        # a contiguous FP16 [expert, output, input/group] array.
+        return (
+            packed.dtype == torch.uint8
+            and packed.ndim == 3
+            and packed.is_contiguous()
+            and packed.storage_offset() % 16 == 0
+            and scales is not None
+            and scales.dtype == torch.float16
+            and scales.ndim == 3
+            and scales.is_contiguous()
+            and scales.shape[:2] == packed.shape[:2]
+            and scales.shape[2] * group_size == packed.shape[2] * 2
+        )
+
+    @staticmethod
     def _supports_current_device() -> bool:
         return current_platform.is_cuda_alike() or current_platform.is_xpu()
 
@@ -746,13 +769,55 @@ class TritonWNA16Experts(TritonExperts):
         )
         intermediate_cache3 = _resize_cache(workspace2, (num_tokens, top_k_num, K))
 
+        use_pascal_cuda = (
+            current_platform.is_cuda()
+            and current_platform.get_device_capability(hidden_states.get_device())
+            in ((6, 0), (6, 1))
+            and self.quant_config.use_int4_w4a16
+            and self.quant_config.w1_zp is None
+            and self.quant_config.w2_zp is None
+            and hidden_states.dtype == torch.float16
+            and not envs.VLLM_BATCH_INVARIANT
+            and self.block_shape is not None
+            and self.block_shape[0] == 0
+            and self.block_shape[1] in (32, 64, 128)
+            and self._has_pascal_weight_layout(w1, self.w1_scale, self.block_shape[1])
+            and self._has_pascal_weight_layout(w2, self.w2_scale, self.block_shape[1])
+            and (
+                apply_router_weight_on_input
+                or (
+                    topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()
+                )
+            )
+        )
+        if use_pascal_cuda:
+            # One group per split keeps dynamic shared memory within Pascal's
+            # 48 KiB limit on both the gate/up and the down projection.
+            assert self.block_shape is not None
+            config = {
+                "BLOCK_SIZE_M": min(config["BLOCK_SIZE_M"], 16),
+                "BLOCK_SIZE_N": 128,
+                "BLOCK_SIZE_K": self.block_shape[1],
+            }
+            project = partial(
+                invoke_fused_moe_wna16_cuda_kernel, block_shape=self.block_shape
+            )
+        else:
+            project = partial(
+                invoke_fused_moe_wna16_triton_kernel,
+                compute_type=compute_type,
+                use_int8_w8a16=self.quant_config.use_int8_w8a16,
+                use_int4_w4a16=self.quant_config.use_int4_w4a16,
+                block_shape=self.block_shape,
+            )
+
         # Include fused shared-expert rows while preserving EP remapping.
         num_align_experts = w1.shape[0] if expert_map is None else global_num_experts
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
             topk_ids, config["BLOCK_SIZE_M"], num_align_experts, expert_map
         )
 
-        invoke_fused_moe_wna16_triton_kernel(
+        project(
             hidden_states,
             w1,
             intermediate_cache1,
@@ -765,10 +830,6 @@ class TritonWNA16Experts(TritonExperts):
             False,  # mul_routed_weights
             top_k_num,
             config,
-            compute_type=compute_type,
-            use_int8_w8a16=self.quant_config.use_int8_w8a16,
-            use_int4_w4a16=self.quant_config.use_int4_w4a16,
-            block_shape=self.block_shape,
         )
 
         self.activation(
@@ -785,7 +846,7 @@ class TritonWNA16Experts(TritonExperts):
             self.block_shape,
         )
 
-        invoke_fused_moe_wna16_triton_kernel(
+        project(
             qintermediate_cache2,
             w2,
             intermediate_cache3,
@@ -798,10 +859,6 @@ class TritonWNA16Experts(TritonExperts):
             not apply_router_weight_on_input,
             1,
             config,
-            compute_type=compute_type,
-            use_int8_w8a16=self.quant_config.use_int8_w8a16,
-            use_int4_w4a16=self.quant_config.use_int4_w4a16,
-            block_shape=self.block_shape,
         )
 
         # separate function is required for MoE + LoRA

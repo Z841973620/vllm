@@ -100,8 +100,8 @@ class CompressedTensorsWNA16(CompressedTensorsScheme):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        # Turing and up
-        return 75
+        # Exllama handles symmetric, grouped INT4 with FP16 activations on Pascal.
+        return 60
 
     def create_weights(
         self,

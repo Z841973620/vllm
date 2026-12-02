@@ -4,11 +4,12 @@
 
 from collections.abc import Iterable, Mapping
 from functools import partial
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Literal
 
 import torch
 import torch.nn as nn
 from transformers import BaseImageProcessor, BatchFeature, PreTrainedConfig
+from typing_extensions import TypedDict
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions

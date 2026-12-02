@@ -8,9 +8,9 @@ This is similar in concept to the `collections` module.
 import math
 from collections import defaultdict
 from collections.abc import Callable, Generator, Hashable, Iterable, Mapping, Sequence
-from typing import Generic, Literal, TypeVar, assert_never, overload
+from typing import Generic, Literal, TypeVar, overload
 
-from typing_extensions import TypeIs
+from typing_extensions import TypeIs, assert_never
 
 T = TypeVar("T")
 

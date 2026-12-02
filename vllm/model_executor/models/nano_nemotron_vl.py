@@ -12,11 +12,12 @@ import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from functools import cached_property
 from io import BytesIO
-from typing import Annotated, Literal, TypeAlias, TypedDict, cast
+from typing import Annotated, Literal, TypeAlias, cast
 
 import torch
 import torch.nn as nn
 from transformers import BatchFeature, PreTrainedConfig
+from typing_extensions import TypedDict
 
 from vllm import envs
 from vllm.config import VllmConfig

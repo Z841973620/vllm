@@ -7,7 +7,7 @@
 # Licensed under The MIT License [see LICENSE for details]
 # --------------------------------------------------------
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Literal, TypeAlias, TypedDict
+from typing import Annotated, Literal, TypeAlias
 
 import regex as re
 import torch
@@ -20,6 +20,7 @@ from transformers.models.got_ocr2.image_processing_got_ocr2 import (
 from transformers.models.internvl.video_processing_internvl import (
     InternVLVideoProcessor,
 )
+from typing_extensions import TypedDict
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions

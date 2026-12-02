@@ -49,7 +49,7 @@ install(CODE "set(CMAKE_INSTALL_LOCAL_ONLY TRUE)" ALL_COMPONENTS)
 # Supported python versions.  These versions will be searched in order, the
 # first match will be selected.  These should be kept in sync with setup.py.
 #
-set(PYTHON_SUPPORTED_VERSIONS "3.11" "3.12" "3.13" "3.14")
+set(PYTHON_SUPPORTED_VERSIONS "3.10" "3.11" "3.12" "3.13" "3.14")
 
 # Supported AMD GPU architectures.
 set(HIP_SUPPORTED_ARCHS "gfx906;gfx908;gfx90a;gfx942;gfx950;gfx1250;gfx1030;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201")
@@ -143,14 +143,18 @@ elseif(DEFINED CMAKE_CUDA_COMPILER_VERSION AND
    CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
   set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.1;10.3;12.0;12.1")
 else()
-  set(CUDA_SUPPORTED_ARCHS "7.0;7.5;8.0;8.6;8.7;8.9;9.0")
+  set(CUDA_SUPPORTED_ARCHS "6.0;6.1;7.0;7.5;8.0;8.6;8.7;8.9;9.0")
 endif()
 
 #
 # spinloop extension (pure CXX; must stay above the non-CUDA device branch so
 # CPU builds define the target before the early return)
-# This extension requires SABI 3.11 since it relies on Py_buffer support.
+# Both spinloop and fs_io_C use Py_buffer, part of the stable ABI since 3.11.
+# On Python 3.10, build these two modules against the full CPython ABI.
 #
+if(Python_VERSION VERSION_GREATER_EQUAL 3.11)
+  set(VLLM_BUFFER_API_ARGS USE_SABI 3.11)
+endif()
 set(VLLM_SPINLOOP_EXT_SRC "csrc/spinloop.cpp")
 set(SPINLOOP_COMPILE_FLAGS "")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
@@ -162,7 +166,7 @@ define_extension_target(
   LANGUAGE CXX
   SOURCES ${VLLM_SPINLOOP_EXT_SRC}
   COMPILE_FLAGS ${SPINLOOP_COMPILE_FLAGS}
-  USE_SABI 3.11
+  ${VLLM_BUFFER_API_ARGS}
   WITH_SOABI)
 
 #
@@ -175,7 +179,7 @@ define_extension_target(
   DESTINATION vllm
   LANGUAGE CXX
   SOURCES csrc/fs_io.cpp
-  USE_SABI 3.11
+  ${VLLM_BUFFER_API_ARGS}
   WITH_SOABI)
 
 #
@@ -243,6 +247,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   cuda_archs_loose_intersection(CUDA_ARCHS
     "${CUDA_SUPPORTED_ARCHS}" "${CUDA_ARCHS}")
   message(STATUS "CUDA supported target architectures: ${CUDA_ARCHS}")
+  if(CUDA_ARCHS MATCHES "^6[.][01]([+]PTX)?(;6[.][01]([+]PTX)?)*$")
+    set(VLLM_PASCAL_ONLY ON)
+  endif()
   if(NOT CUDA_ARCHS)
     message(FATAL_ERROR
       "No supported CUDA architectures; the build would produce a binary "
@@ -1578,8 +1585,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 endif()
 
 # DeepGEMM and DeepSelect host code uses C++20 <format>, which libstdc++
-# provides only from GCC 13 onward.
-if (VLLM_GPU_LANG STREQUAL "CUDA"
+# provides only from GCC 13 onward. Neither project has Pascal kernels.
+if (VLLM_GPU_LANG STREQUAL "CUDA" AND NOT VLLM_PASCAL_ONLY
     AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
     AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "13")
   message(FATAL_ERROR
@@ -1589,8 +1596,8 @@ if (VLLM_GPU_LANG STREQUAL "CUDA"
     "See: https://github.com/vllm-project/vllm/issues/58158")
 endif()
 
-# For CUDA we also build and ship some external projects.
-if (VLLM_GPU_LANG STREQUAL "CUDA")
+# These external kernels target GPUs newer than Pascal.
+if (VLLM_GPU_LANG STREQUAL "CUDA" AND NOT VLLM_PASCAL_ONLY)
     include(cmake/external_projects/deepgemm.cmake)
     include(cmake/external_projects/deepselect.cmake)
     include(cmake/external_projects/fmha_sm100.cmake)
@@ -1599,6 +1606,10 @@ if (VLLM_GPU_LANG STREQUAL "CUDA")
     include(cmake/external_projects/qutlass.cmake)
     include(cmake/external_projects/tml_fa4.cmake)
 
-    # vllm-flash-attn should be last as it overwrites some CMake functions
-    include(cmake/external_projects/vllm_flash_attn.cmake)
 endif ()
+
+# Keep FA last: its native build overrides some of our CMake functions.
+# Pascal only needs its Python rotary embedding helpers.
+if(VLLM_GPU_LANG STREQUAL "CUDA")
+  include(cmake/external_projects/vllm_flash_attn.cmake)
+endif()

@@ -6,18 +6,10 @@ from collections.abc import Callable, Generator, ItemsView, Iterable, Mapping, S
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import lru_cache
-from typing import (
-    TYPE_CHECKING,
-    ClassVar,
-    Generic,
-    NamedTuple,
-    Protocol,
-    TypeAlias,
-    assert_never,
-)
+from typing import TYPE_CHECKING, ClassVar, Generic, NamedTuple, Protocol, TypeAlias
 
 import torch
-from typing_extensions import TypeVar
+from typing_extensions import TypeVar, assert_never
 
 from vllm.config import SchedulerConfig
 from vllm.inputs import (

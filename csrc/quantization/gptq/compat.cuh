@@ -12,18 +12,18 @@ namespace gptq {
 __device__ __forceinline__ void atomicAdd_half(half* address, half val) {
   unsigned int* address_as_ui =
       (unsigned int*)((char*)address - ((size_t)address & 2));
+  const unsigned int shift = (reinterpret_cast<size_t>(address) & 2) ? 16 : 0;
+  const unsigned int mask = 0xffffu << shift;
   unsigned int old = *address_as_ui;
   unsigned int assumed;
 
   do {
     assumed = old;
-    __half_raw hsum;
-    hsum.x = (size_t)address & 2 ? (old >> 16) : (old & 0xffff);
-    half tmpres = __hadd(hsum, val);
-    hsum = __half_raw(tmpres);
-    old = (size_t)address & 2 ? (old & 0xffff) | (hsum.x << 16)
-                              : (old & 0xffff0000) | hsum.x;
-    old = atomicCAS(address_as_ui, assumed, old);
+    const half previous =
+        __ushort_as_half(static_cast<unsigned short>(assumed >> shift));
+    const unsigned int sum_bits = __half_as_ushort(__hadd(previous, val));
+    old = atomicCAS(address_as_ui, assumed,
+                    (assumed & ~mask) | (sum_bits << shift));
   } while (assumed != old);
 }
 

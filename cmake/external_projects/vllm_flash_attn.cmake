@@ -29,6 +29,26 @@ if (DEFINED ENV{VLLM_FLASH_ATTN_SRC_DIR})
   set(VLLM_FLASH_ATTN_SRC_DIR $ENV{VLLM_FLASH_ATTN_SRC_DIR})
 endif()
 
+set(VLLM_FLASH_ATTN_REVISION "9cd61de38763d712bb6ce56e2a02cc2bf718c89f")
+
+if(VLLM_PASCAL_ONLY)
+  if(NOT VLLM_FLASH_ATTN_SRC_DIR)
+    FetchContent_Declare(pascal_fa_helpers
+      URL "https://codeload.github.com/vllm-project/flash-attention/tar.gz/${VLLM_FLASH_ATTN_REVISION}"
+      URL_HASH SHA256=b0dcc13a7e4d5ed4bf69f092d7eb50c1b80de76a4e33315a722c893f9488ab9d
+      SOURCE_SUBDIR vllm_flash_attn)
+    FetchContent_MakeAvailable(pascal_fa_helpers)
+    set(VLLM_FLASH_ATTN_SRC_DIR "${pascal_fa_helpers_SOURCE_DIR}")
+  endif()
+  # Vision rotary embeddings use these Python/Triton modules even without FA2.
+  install(DIRECTORY "${VLLM_FLASH_ATTN_SRC_DIR}/vllm_flash_attn/layers" "${VLLM_FLASH_ATTN_SRC_DIR}/vllm_flash_attn/ops"
+    DESTINATION vllm/vllm_flash_attn COMPONENT _C_stable_libtorch
+    FILES_MATCHING PATTERN "*.py")
+  install(FILES "${VLLM_FLASH_ATTN_SRC_DIR}/LICENSE"
+    DESTINATION vllm/vllm_flash_attn COMPONENT _C_stable_libtorch)
+  return()
+endif()
+
 if(VLLM_FLASH_ATTN_SRC_DIR)
   FetchContent_Declare(
           vllm-flash-attn SOURCE_DIR
@@ -39,7 +59,7 @@ else()
   FetchContent_Declare(
           vllm-flash-attn
           GIT_REPOSITORY https://github.com/vllm-project/flash-attention.git
-          GIT_TAG 9cd61de38763d712bb6ce56e2a02cc2bf718c89f
+          GIT_TAG ${VLLM_FLASH_ATTN_REVISION}
           GIT_PROGRESS TRUE
           # Don't share the vllm-flash-attn build between build types
           BINARY_DIR ${CMAKE_BINARY_DIR}/vllm-flash-attn

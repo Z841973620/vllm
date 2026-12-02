@@ -10,11 +10,12 @@
 from abc import abstractmethod
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from functools import cached_property
-from typing import Annotated, Any, Literal, TypeAlias, TypedDict, TypeVar
+from typing import Annotated, Any, Literal, TypeAlias, TypeVar
 
 import torch
 import torch.nn as nn
 from transformers import BatchFeature, PreTrainedConfig
+from typing_extensions import TypedDict
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions

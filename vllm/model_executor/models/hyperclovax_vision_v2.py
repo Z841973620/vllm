@@ -11,11 +11,12 @@ Supports:
 
 from collections.abc import Iterable, Mapping, Sequence
 from functools import partial
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Literal
 
 import torch
 import torch.nn as nn
 from transformers import BatchFeature
+from typing_extensions import TypedDict
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions

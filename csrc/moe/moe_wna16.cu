@@ -10,6 +10,9 @@
 #include <cuda_bf16.h>
 #include "torch_utils.h"
 #include "moe_wna16_utils.h"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+  #include "../quantization/gptq/compat.cuh"
+#endif
 
 #define DIVIDE(x, size) (((x) + (size) - 1) / (size))
 
@@ -97,8 +100,6 @@ __global__ void moe_wna16_gemm_kernel(
     const uint64_t expert_offset = ((uint64_t)size_n) * size_k * expert_id;
     const uint32_t* expert_qweight = qweight + expert_offset / pack_factor;
     const scalar_t* expert_scales = scales + expert_offset / group_size;
-    const uint32_t* expert_qzeros =
-        qzeros + expert_offset / group_size / pack_factor;
 
     // load 4*int32 one time: 4 int32 = 128 bit = 1 float4
     // weight would be loaded in loop
@@ -138,6 +139,8 @@ __global__ void moe_wna16_gemm_kernel(
         qzero_f2 = Dtype::num2num2(Dtype::int2num(128));
       }
     } else {
+      const uint32_t* expert_qzeros =
+          qzeros + expert_offset / group_size / pack_factor;
       int qzeros_offset_tmp =
           (offset_n / (8 / bit)) * (size_k / group_size / GROUPS) +
           offset_k / group_size / GROUPS;
@@ -216,8 +219,12 @@ __global__ void moe_wna16_gemm_kernel(
       if (mul_topk_weight) {
         res[m] *= topk_weights[token_index];
       }
-      atomicAdd(&output[token_index * size_n + offset_n],
-                Dtype::float2num(res[m]));
+      auto* result = &output[token_index * size_n + offset_n];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+      vllm::gptq::atomicAdd_half(result, Dtype::float2num(res[m]));
+#else
+    atomicAdd(result, Dtype::float2num(res[m]));
+#endif
     }
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
@@ -299,7 +306,7 @@ torch::stable::Tensor moe_wna16_gemm(
   }
   const int num_token_blocks = (EM + BLOCK_SIZE_M - 1) / BLOCK_SIZE_M;
 
-  const uint32_t* b_qzeros_ptr;
+  const uint32_t* b_qzeros_ptr = nullptr;
   if (b_qzeros.has_value())
     b_qzeros_ptr = (const uint32_t*)b_qzeros.value().const_data_ptr<uint8_t>();
   const float* topk_weights_ptr = nullptr;

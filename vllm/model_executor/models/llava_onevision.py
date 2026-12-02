@@ -3,7 +3,7 @@
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Literal, Protocol, TypeAlias, TypedDict
+from typing import Annotated, Literal, Protocol, TypeAlias
 
 import torch
 import torch.nn as nn
@@ -12,6 +12,7 @@ from transformers.models.llava_onevision.modeling_llava_onevision import (
     get_anyres_image_grid_shape,
     unpad_image,
 )
+from typing_extensions import TypedDict
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions

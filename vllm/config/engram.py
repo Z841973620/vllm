@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING
 
 from pydantic import model_validator
+from typing_extensions import Self
 
 from vllm.config.utils import config, get_hash_factors, hash_factors
 
@@ -89,9 +90,7 @@ class EngramConfig:
             from vllm.platforms import current_platform
 
             if field != "ple_layer_ids" or not current_platform.is_cuda():
-                raise ValueError(
-                    "host_file_gather requires a Qwen4Exp model on CUDA"
-                )
+                raise ValueError("host_file_gather requires a Qwen4Exp model on CUDA")
 
     def resolve_dp_shared_memory(self, parallel_config: "ParallelConfig") -> None:
         """Share host tables by default wherever the configuration permits."""
@@ -111,9 +110,7 @@ class EngramConfig:
             if parallel_config.enable_elastic_ep:
                 raise ValueError("dp_shared_memory is not supported with elastic EP.")
         if self.host_file_gather and parallel_config.enable_elastic_ep:
-            raise ValueError(
-                "host_file_gather is not supported with elastic EP."
-            )
+            raise ValueError("host_file_gather is not supported with elastic EP.")
         if (
             self.embedding_across_dp
             and parallel_config.data_parallel_size > 1

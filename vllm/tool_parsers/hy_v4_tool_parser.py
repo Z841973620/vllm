@@ -6,9 +6,10 @@ from __future__ import annotations
 import ast
 import json
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any
 
 import regex as re
+from typing_extensions import TypedDict
 
 import vllm.envs as envs
 from vllm.entrypoints.generate.base.protocol import (
