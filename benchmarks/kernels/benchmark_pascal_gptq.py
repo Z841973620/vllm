@@ -12,24 +12,24 @@ import torch
 from safetensors import safe_open
 
 
-def load_shard(model_dir, weight_map, projection, parameter, rank):
-    key = f"model.language_model.layers.0.mlp.{projection}_proj.{parameter}"
+def load_shard(model_dir, weight_map, stem, parameter, rank, row_parallel):
+    key = f"model.language_model.layers.{stem}.{parameter}"
     with safe_open(model_dir / weight_map[key], framework="pt") as handle:
         tensor = handle.get_slice(key)
         n, cols = tensor.get_shape()
-        if projection == "down":
+        if row_parallel:
             return tensor[:, rank * (cols // 4) : (rank + 1) * (cols // 4)].contiguous()
         return tensor[rank * (n // 4) : (rank + 1) * (n // 4)]
 
 
-def replay_us(run, calls, repeats):
-    for _ in range(3):
+def replay_us(runs, calls, repeats):
+    for run in runs:
         run()
     torch.accelerator.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        for _ in range(calls):
-            run()
+        for i in range(calls):
+            runs[i % len(runs)]()
     graph.replay()
     torch.accelerator.synchronize()
     times = []
@@ -44,6 +44,76 @@ def replay_us(run, calls, repeats):
     return statistics.median(times)
 
 
+def reference_output(packed, scales, inputs):
+    n = packed.size(0)
+    expected = torch.empty(inputs.size(0), n)
+    shifts = torch.arange(0, 32, 4, dtype=torch.int32)
+    # Unpack in output-column blocks to bound CPU reference memory.
+    for start in range(0, n, 512):
+        stripe = slice(start, start + 512)
+        codes = ((packed[stripe, :, None] >> shifts) & 15).flatten(1)
+        weights = (codes.float() - 8) * scales[stripe].float().repeat_interleave(128, 1)
+        expected[:, stripe] = inputs @ weights.T
+
+    return expected
+
+
+def device_weights(packed, scales):
+    n, k = packed.size(0), packed.size(1) * 8
+    weight = packed.T.contiguous().cuda()
+    scale = scales.T.contiguous().cuda()
+    zero = torch.full((k // 128, n // 8), 0x77777777, device="cuda", dtype=torch.int32)
+    torch.ops._C.gptq_shuffle(weight, 4)
+    return weight, zero, scale
+
+
+def benchmark_output_projections(args, weight_map):
+    # One projection is 3.75 MiB and can fit in GP100's L2. Cycle through eight
+    # layers to measure the weight traffic seen between successive model steps.
+    runs, errors = [], []
+    model_stems = [
+        f"{i}." + ("self_attn.o_proj" if i % 4 == 3 else "linear_attn.out_proj")
+        for i in range(8)
+    ]
+    for stem in model_stems:
+        packed, scales = (
+            load_shard(args.model, weight_map, stem, key, args.rank, True)
+            for key in ("weight_packed", "weight_scale")
+        )
+        scales = scales.half()
+        x = torch.randn(4, 1536).half()
+        ref = reference_output(packed, scales, x.float())
+        run = partial(
+            torch.ops._C.gptq_gemm,
+            x.cuda(),
+            *device_weights(packed, scales),
+            True,
+            False,
+            4,
+        )
+        delta = run().cpu().float() - ref
+        runs.append(run)
+        errors.append(((delta.norm() / ref.norm()).item(), delta.abs().max().item()))
+    for layers in (1, 8):
+        # Every layer receives equal weight in each graph replay.
+        calls = ((args.calls + layers - 1) // layers) * layers
+        print(
+            json.dumps(
+                dict(
+                    projection="out",
+                    m=4,
+                    k=1536,
+                    n=5120,
+                    layers=layers,
+                    median_us=replay_us(runs[:layers], calls, args.repeats),
+                    relative_l2=max(e[0] for e in errors[:layers]),
+                    max_abs=max(e[1] for e in errors[:layers]),
+                )
+            ),
+            flush=True,
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
@@ -52,6 +122,11 @@ def main():
     parser.add_argument("--library", type=Path, help="Use a specific built _C library")
     parser.add_argument("--calls", type=int, default=12)
     parser.add_argument("--repeats", type=int, default=9)
+    parser.add_argument(
+        "--output-projections",
+        action="store_true",
+        help="Time M=4 output projections from one and eight TP4 layers",
+    )
     args = parser.parse_args()
     if args.library:
         torch.ops.load_library(str(args.library.resolve(strict=True)))
@@ -63,6 +138,9 @@ def main():
     weight_map = json.loads((args.model / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
+    if args.output_projections:
+        benchmark_output_projections(args, weight_map)
+        return
     for name, projections in [
         ("gate", ["gate"]),
         ("gate_up", ["gate", "up"]),
@@ -71,7 +149,14 @@ def main():
         packed, scales = (
             torch.cat(
                 [
-                    load_shard(args.model, weight_map, proj, key, args.rank)
+                    load_shard(
+                        args.model,
+                        weight_map,
+                        f"0.mlp.{proj}_proj",
+                        key,
+                        args.rank,
+                        proj == "down",
+                    )
                     for proj in projections
                 ]
             )
@@ -81,23 +166,8 @@ def main():
         n, k = packed.shape[0], packed.shape[1] * 8
         batches = [torch.randn(m, k).half() for m in args.batch_sizes]
         inputs = torch.cat(batches).float()
-        expected = torch.empty(inputs.size(0), n)
-        shifts = torch.arange(0, 32, 4, dtype=torch.int32)
-        # Unpack in output-column blocks to bound CPU reference memory.
-        for start in range(0, n, 512):
-            stripe = slice(start, start + 512)
-            codes = ((packed[stripe, :, None] >> shifts) & 15).flatten(1)
-            weights = (codes.float() - 8) * scales[stripe].float().repeat_interleave(
-                128, 1
-            )
-            expected[:, stripe] = inputs @ weights.T
-
-        weight = packed.T.contiguous().cuda()
-        scale = scales.T.contiguous().cuda()
-        zero = torch.full(
-            (k // 128, n // 8), 0x77777777, device="cuda", dtype=torch.int32
-        )
-        torch.ops._C.gptq_shuffle(weight, 4)
+        expected = reference_output(packed, scales, inputs)
+        weight, zero, scale = device_weights(packed, scales)
         for host_x, ref in zip(batches, expected.split(args.batch_sizes)):
             m = host_x.size(0)
             x = host_x.cuda()
@@ -106,7 +176,7 @@ def main():
                 torch.ops._C.gptq_gemm, x, weight, zero, scale, True, False, 4
             )
 
-            median_us = replay_us(run, args.calls, args.repeats)
+            median_us = replay_us([run], args.calls, args.repeats)
             error = run().cpu().float() - ref
             print(
                 json.dumps(

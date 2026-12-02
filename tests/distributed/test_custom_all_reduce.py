@@ -20,7 +20,7 @@ from ..utils import (
 )
 
 random.seed(42)
-test_sizes = [random.randint(1024, 2048 * 1024) for _ in range(8)]
+test_sizes = [5120, 20480] + [random.randint(1024, 2048 * 1024) for _ in range(8)]
 for i, v in enumerate(test_sizes):
     test_sizes[i] -= v % 8
 

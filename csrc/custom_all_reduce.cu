@@ -96,9 +96,20 @@ void all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
       break;
     }
     case torch::headeronly::ScalarType::Half: {
+      int threads = 512;
+#if !defined(USE_ROCM)
+      const auto* props = get_device_prop();
+      if (props->major == 6 && props->minor == 0 && fa->world_size_ == 4 &&
+          fa->fully_connected_) {
+        // GP100: distribute the small single-request decode reductions over
+        // more CTAs while retaining the existing ordering and barriers.
+        if (input_size == 5120 * sizeof(half)) threads = 64;
+        if (input_size == 4 * 5120 * sizeof(half)) threads = 128;
+      }
+#endif
       fa->allreduce<half>(stream, reinterpret_cast<half*>(reg_buffer),
                           reinterpret_cast<half*>(out.mutable_data_ptr()),
-                          out.numel());
+                          out.numel(), threads);
       break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))

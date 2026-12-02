@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from vllm.model_executor.layers.utils import (
+    default_unquantized_gemm,
     dispatch_unquantized_gemm,
 )
 from vllm.model_executor.parameter import (
@@ -162,6 +163,36 @@ class LinearMethodBase(QuantizeMethodBase):
         raise NotImplementedError
 
 
+# Local TP4 shard shapes of the Qwen3.5-architecture 27B decoder.
+_GP100_PROJECTION_SUFFIXES = {
+    (1280, 10240): ".mtp.fc",
+    (3584, 5120): ".mtp.layers.0.self_attn.qkv_proj",
+    (5120, 1536): ".mtp.layers.0.self_attn.o_proj",
+    (8704, 5120): ".mtp.layers.0.mlp.gate_up_proj",
+    (5120, 4352): ".mtp.layers.0.mlp.down_proj",
+    (24, 5120): ".linear_attn.in_proj_ba",
+}
+
+
+def _gp100_unquantized_gemm(
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if (
+        bias is None
+        and x.ndim == 2
+        and x.is_cuda
+        and x.device == weight.device
+        and x.dtype == weight.dtype == torch.float16
+        and x.is_contiguous()
+        and weight.is_contiguous()
+    ):
+        return torch.ops._C.pascal_fp16_projection(x, weight)
+    return default_unquantized_gemm(layer, x, weight, bias)
+
+
 class UnquantizedLinearMethod(LinearMethodBase):
     """Linear method without quantization."""
 
@@ -225,6 +256,24 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 and weight.stride(0) != 1
             ):
                 layer.weight.data = weight.t().contiguous().t()
+        elif (
+            current_platform.is_cuda()
+            and self._gemm_impl is default_unquantized_gemm
+            and not envs.VLLM_BATCH_INVARIANT
+            and not getattr(layer, "has_bias", True)
+            and hasattr(torch.ops._C, "pascal_fp16_projection")
+        ):
+            weight = layer.weight
+            suffix = _GP100_PROJECTION_SUFFIXES.get(tuple(weight.shape))
+            if (
+                suffix
+                and ("." + layer.prefix).endswith(suffix)
+                and weight.is_cuda
+                and weight.dtype == torch.float16
+                and weight.is_contiguous()
+                and current_platform.is_device_capability(60, weight.get_device())
+            ):
+                self._gemm_impl = _gp100_unquantized_gemm
 
     def apply(
         self,

@@ -303,7 +303,7 @@ def kernel_pascal_decode_attention(
     softcap,
     num_query_heads: tl.constexpr,
     num_queries_per_kv: tl.constexpr,
-    QP: tl.constexpr,  # next_power_of_2(num_queries_per_kv)
+    QP: tl.constexpr,  # query heads per program
     MAX_QUERY_LEN: tl.constexpr,
     block_table_stride: tl.int64,
     query_stride_0: tl.int64,
@@ -333,7 +333,9 @@ def kernel_pascal_decode_attention(
     """Compute one packed query token and KV head per segment, in FP32."""
     seq_idx = tl.program_id(0) // MAX_QUERY_LEN
     query_pos = tl.program_id(0) % MAX_QUERY_LEN
-    kv_head_idx = tl.program_id(1)
+    groups_per_kv: tl.constexpr = (num_queries_per_kv + QP - 1) // QP
+    kv_head_idx = tl.program_id(1) // groups_per_kv
+    group = tl.program_id(1) % groups_per_kv
     segm_idx = tl.program_id(2) if IS_3D else 0
     start = tl.load(query_start_loc_ptr + seq_idx)
     end = tl.load(query_start_loc_ptr + seq_idx + 1)
@@ -367,8 +369,9 @@ def kernel_pascal_decode_attention(
     offs_q = tl.arange(0, QP)
     offs_t = tl.arange(0, TILE)
     offs_d = tl.arange(0, HEAD_SIZE_PADDED)
-    head = kv_head_idx * num_queries_per_kv + offs_q
-    q_ok = offs_q < num_queries_per_kv
+    local_head = group * QP + offs_q
+    head = kv_head_idx * num_queries_per_kv + local_head
+    q_ok = local_head < num_queries_per_kv
     d_ok = offs_d < HEAD_SIZE
     q = tl.load(
         query_ptr

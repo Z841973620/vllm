@@ -608,8 +608,11 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       SRCS "${VLLM_STABLE_EXT_SRC}"
       CUDA_ARCHS "${CUDA_ARCHS}")
     if(CUDA_ARCHS MATCHES "(^|;)6[.]0([+]PTX)?($|;)")
-      list(APPEND VLLM_STABLE_EXT_SRC "csrc/pascal_fp16_gemm.cu")
-      set_gencode_flags_for_srcs(SRCS "csrc/pascal_fp16_gemm.cu" CUDA_ARCHS "6.0")
+      set(PASCAL_EXT_SRC
+        "csrc/pascal_fp16_gemm.cu"
+        "csrc/pascal_mtp_attention.cu")
+      list(APPEND VLLM_STABLE_EXT_SRC "${PASCAL_EXT_SRC}")
+      set_gencode_flags_for_srcs(SRCS "${PASCAL_EXT_SRC}" CUDA_ARCHS "6.0")
     endif()
     if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
       cuda_archs_loose_intersection(MINIMAX_M3_FUSED_ARCHS

@@ -1131,6 +1131,7 @@ def unified_attention(
             softmax_segm_output,
             softmax_segm_max,
             softmax_segm_expsum,
+            capability == (6, 0),
         )
         return
 
@@ -1305,6 +1306,7 @@ def _pascal_splitd_attention(
     softmax_segm_output,
     softmax_segm_max,
     softmax_segm_expsum,
+    is_sm60,
 ):
     """Paged FP16 attention for Pascal prefill, decode and MTP verification."""
     from vllm.v1.attention.ops.pascal_splitd_attention import (
@@ -1331,48 +1333,106 @@ def _pascal_splitd_attention(
                 segs = 64
             elif 32 * q.shape[0] <= capacity:
                 segs = 32
-        decode_grid = (num_seqs * max_seqlen_q, k.shape[2], segs)
-        kernel_pascal_decode_attention[decode_grid](
-            output_ptr=out,
-            query_ptr=q,
-            key_cache_ptr=k,
-            value_cache_ptr=v,
-            block_tables_ptr=block_table,
-            seq_lens_ptr=seqused_k,
-            query_start_loc_ptr=cu_seqlens_q,
-            scale=softmax_scale,
-            softcap=softcap,
-            num_query_heads=num_query_heads,
-            num_queries_per_kv=num_queries_per_kv,
-            QP=qp,
-            MAX_QUERY_LEN=max_seqlen_q,
-            block_table_stride=block_table.stride(0),
-            query_stride_0=q.stride(0),
-            query_stride_1=q.stride(1),
-            output_stride_0=out.stride(0),
-            output_stride_1=out.stride(1),
-            BLOCK_SIZE=v.shape[1],
-            TILE=tile,
-            HEAD_SIZE=head_size,
-            HEAD_SIZE_PADDED=head_size_padded,
-            USE_SOFTCAP=(softcap > 0),
-            SLIDING_WINDOW=(1 + window_size[0]),
-            stride_k_cache_0=k.stride(0),
-            stride_k_cache_1=k.stride(1),
-            stride_k_cache_2=k.stride(2),
-            stride_k_cache_3=k.stride(3),
-            stride_v_cache_0=v.stride(0),
-            stride_v_cache_1=v.stride(1),
-            stride_v_cache_2=v.stride(2),
-            stride_v_cache_3=v.stride(3),
-            NUM_SEGMENTS_PER_SEQ=segs,
-            IS_3D=use_3d,
-            segm_output_ptr=softmax_segm_output if use_3d else None,
-            segm_max_ptr=softmax_segm_max if use_3d else None,
-            segm_expsum_ptr=softmax_segm_expsum if use_3d else None,
-            num_warps=warps,
-            num_stages=1,
+        # A single request can reuse unused token rows of the existing workspace.
+        one_request = (
+            is_sm60
+            and use_3d
+            and num_seqs == 1
+            and num_query_heads == 6
+            and k.shape[2] == 1
+            and head_size == 256
         )
+        wide_split = (
+            one_request
+            and all(
+                x.is_contiguous() and x.dtype == torch.float32
+                for x in (softmax_segm_output, softmax_segm_max, softmax_segm_expsum)
+            )
+            and softmax_segm_output.numel() >= q.shape[0] * 6 * 128 * 256
+            and min(softmax_segm_max.numel(), softmax_segm_expsum.numel())
+            >= q.shape[0] * 6 * 128
+        )
+        native_mtp = (
+            wide_split
+            and max_seqlen_q == 4
+            and k.shape[1] == 800
+            and softcap == 0
+            and window_size[0] == -1
+            and k.dtype == v.dtype == torch.float16
+            and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
+            and k.stride(0) == v.stride(0)
+            and k.stride(1) == v.stride(1)
+            and block_table.dtype
+            == seqused_k.dtype
+            == cu_seqlens_q.dtype
+            == torch.int32
+            and block_table.stride(1) == 1
+            and cu_seqlens_q.is_contiguous()
+            and hasattr(torch.ops._C, "pascal_mtp_attention")
+        )
+        if native_mtp:
+            tile, segs = 16, 128
+            torch.ops._C.pascal_mtp_attention(
+                q,
+                k,
+                v,
+                block_table,
+                seqused_k,
+                cu_seqlens_q,
+                softmax_scale,
+                softmax_segm_output,
+                softmax_segm_max,
+                softmax_segm_expsum,
+            )
+        else:
+            if wide_split and max_seqlen_q == 1:
+                qp, warps, tile, segs = 2, 2, 8, 128
+            decode_grid = (
+                num_seqs * max_seqlen_q,
+                k.shape[2] * triton.cdiv(num_queries_per_kv, qp),
+                segs,
+            )
+            kernel_pascal_decode_attention[decode_grid](
+                output_ptr=out,
+                query_ptr=q,
+                key_cache_ptr=k,
+                value_cache_ptr=v,
+                block_tables_ptr=block_table,
+                seq_lens_ptr=seqused_k,
+                query_start_loc_ptr=cu_seqlens_q,
+                scale=softmax_scale,
+                softcap=softcap,
+                num_query_heads=num_query_heads,
+                num_queries_per_kv=num_queries_per_kv,
+                QP=qp,
+                MAX_QUERY_LEN=max_seqlen_q,
+                block_table_stride=block_table.stride(0),
+                query_stride_0=q.stride(0),
+                query_stride_1=q.stride(1),
+                output_stride_0=out.stride(0),
+                output_stride_1=out.stride(1),
+                BLOCK_SIZE=v.shape[1],
+                TILE=tile,
+                HEAD_SIZE=head_size,
+                HEAD_SIZE_PADDED=head_size_padded,
+                USE_SOFTCAP=(softcap > 0),
+                SLIDING_WINDOW=(1 + window_size[0]),
+                stride_k_cache_0=k.stride(0),
+                stride_k_cache_1=k.stride(1),
+                stride_k_cache_2=k.stride(2),
+                stride_k_cache_3=k.stride(3),
+                stride_v_cache_0=v.stride(0),
+                stride_v_cache_1=v.stride(1),
+                stride_v_cache_2=v.stride(2),
+                stride_v_cache_3=v.stride(3),
+                NUM_SEGMENTS_PER_SEQ=segs,
+                IS_3D=use_3d,
+                segm_output_ptr=softmax_segm_output if use_3d else None,
+                segm_max_ptr=softmax_segm_max if use_3d else None,
+                segm_expsum_ptr=softmax_segm_expsum if use_3d else None,
+                num_warps=warps,
+                num_stages=1,
+            )
         if use_3d:
             _reduce_pascal_segments(
                 q,

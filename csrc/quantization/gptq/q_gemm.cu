@@ -1378,6 +1378,88 @@ void gemm_half_q_half_cuda(cublasHandle_t cublas_handle, const half* a,
   }
 }
 
+#if !defined(USE_ROCM)
+// TP4 output projections in the 27B hybrid model have K=1536, N=5120.
+// Each warp covers 32 columns. Four lanes per output column divide up K.
+__global__ void pascal_gptq_output_projection(
+    const half* __restrict__ a, const uint32_t* __restrict__ weights,
+    const uint32_t* __restrict__ zeros, const half* __restrict__ scales,
+    float* __restrict__ partials, int zero_offset) {
+  #if __CUDA_ARCH__ == 600
+  constexpr int k = 1536, n = 5120, m = 4;
+  const int lane = threadIdx.x % 32;
+  const int col = blockIdx.x * 128 + (threadIdx.x / 32 * 8 + lane % 8) * 4;
+  float accum[m][4] = {};
+  for (int group = blockIdx.z * 3; group < (blockIdx.z + 1) * 3; ++group) {
+    uint32_t packed_zeros =
+        __ldg(zeros + group * (n / 8) + col / 8) >> (4 * (col % 8));
+    half2 bias[4][2];
+    float scale[4];
+    #pragma unroll
+    for (int o = 0; o < 4; ++o) {
+      uint32_t zero = ((packed_zeros >> (o * 4)) & 15) + zero_offset;
+      bias[o][0] = half2_uint32((0xe400u + zero) * 0x10001u).as_half2;
+      bias[o][1] = half2_uint32((0xd400u + 16 * zero) * 0x10001u).as_half2;
+      scale[o] = __half2float(__ldg(scales + group * n + col + o));
+    }
+    #pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int word = group * 16 + step * 4 + lane / 8;
+      uint4 w = __ldg(reinterpret_cast<const uint4*>(weights + word * n + col));
+      uint32_t packed[4] = {w.x, w.y, w.z, w.w};
+      uint4 x[m];
+    #pragma unroll
+      for (int r = 0; r < m; ++r) {
+        x[r] = __ldg(reinterpret_cast<const uint4*>(a + r * k + word * 8));
+      }
+    #pragma unroll
+      for (int o = 0; o < 4; ++o) {
+        half2 dq[4];
+    #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          uint32_t mask = i % 2 ? 0x00f000f0 : 0x000f000f;
+          uint32_t bits = ((packed[o] >> (8 * (i / 2))) & mask) | 0x64006400;
+          half2 encoded = half2_uint32(bits).as_half2;
+          dq[i] = i % 2
+                      ? __hfma2(encoded, __float2half2_rn(1.f / 16), bias[o][1])
+                      : __hadd2(encoded, bias[o][0]);
+        }
+    #pragma unroll
+        for (int r = 0; r < m; ++r) {
+          // Keep Exllama's eight-element dot. Extending its FP16 accumulation
+          // into the next packed word can discard a cancellation residual.
+          float dot = dot22_8_f(dq, reinterpret_cast<const half*>(&x[r]));
+          accum[r][o] = fmaf(dot, scale[o], accum[r][o]);
+        }
+      }
+    }
+  }
+    #pragma unroll
+  for (int r = 0; r < m; ++r) {
+    #pragma unroll
+    for (int o = 0; o < 4; ++o) {
+      float sum = accum[r][o];
+      sum += __shfl_down_sync(0xffffffff, sum, 16);
+      sum += __shfl_down_sync(0xffffffff, sum, 8);
+      if (lane < 8) partials[(blockIdx.z * m + r) * n + col + o] = sum;
+    }
+  }
+  #endif
+}
+
+__global__ void pascal_gptq_output_reduce(const float* __restrict__ partials,
+                                          half* __restrict__ output) {
+  #if __CUDA_ARCH__ == 600
+  constexpr int elements = 4 * 5120;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  float sum = partials[i];
+    #pragma unroll
+  for (int s = 1; s < 4; ++s) sum += partials[s * elements + i];
+  output[i] = __float2half_rn(sum);
+  #endif
+}
+#endif
+
 __global__ void shuffle_4bit_kernel(uint32_t* __restrict__ b_q_weight,
                                     const int size_k, const int size_n) {
   auto n = blockIdx.x * THREADS_X + threadIdx.x;
@@ -1468,6 +1550,40 @@ torch::stable::Tensor gptq_gemm(torch::stable::Tensor a,
   STD_TORCH_CHECK(a.size(1) % num_groups == 0, "Input size K = ", a.size(1),
                   " is not divisible by the number of groups = ", num_groups);
 
+#if !defined(USE_ROCM)
+  if (use_exllama && bit == 4 && a.size(0) == 4 && a.size(1) == 1536 &&
+      b_q_weight.size(1) == 5120 && num_groups == 12 &&
+      a.scalar_type() == torch::headeronly::ScalarType::Half &&
+      a.is_contiguous() && b_q_weight.is_contiguous() &&
+      b_gptq_scales.is_contiguous() && b_gptq_qzeros.is_contiguous()) {
+    const auto* props = get_device_prop();
+    if (props->major == 6 && props->minor == 0) {
+      // The old kernel reads activations one half at a time, but also loads
+      // weights in 16-byte vectors. Contiguous views may have a byte offset.
+      if (reinterpret_cast<uintptr_t>(b_q_weight.data_ptr()) % alignof(uint4)) {
+        b_q_weight = torch::stable::clone(b_q_weight);
+      } else if (reinterpret_cast<uintptr_t>(a.data_ptr()) % alignof(uint4) ==
+                 0) {
+        auto c = torch::stable::new_empty(a, {4, 5120}, a.scalar_type());
+        auto partials = torch::stable::new_empty(
+            a, {4, 4, 5120}, torch::headeronly::ScalarType::Float);
+        const auto stream = get_current_cuda_stream();
+        vllm::gptq::
+            pascal_gptq_output_projection<<<dim3(40, 1, 4), 128, 0, stream>>>(
+                static_cast<const half*>(a.data_ptr()),
+                static_cast<const uint32_t*>(b_q_weight.data_ptr()),
+                static_cast<const uint32_t*>(b_gptq_qzeros.data_ptr()),
+                static_cast<const half*>(b_gptq_scales.data_ptr()),
+                static_cast<float*>(partials.data_ptr()),
+                use_v2_format ? 0 : 1);
+        vllm::gptq::pascal_gptq_output_reduce<<<80, 256, 0, stream>>>(
+            static_cast<const float*>(partials.data_ptr()),
+            static_cast<half*>(c.data_ptr()));
+        return c;
+      }
+    }
+  }
+#endif
   auto c = torch::stable::new_zeros(a, {a.size(0), b_q_weight.size(1)});
   std::optional<torch::stable::Tensor> temp_dq;
   if (vllm::gptq::reconstruct_gptq_for_gemm(a.size(0), bit, use_exllama)) {

@@ -30,13 +30,14 @@ def test_gptq_gemm_opcheck():
     opcheck(torch.ops._C.gptq_gemm, (a, weight, zeros, scales, use_exllama, False, bit))
 
 
-@pytest.mark.parametrize("m", [4, 8, 16])
+@pytest.mark.parametrize(
+    "m,k,n", [(4, 4352, 4096), (8, 4352, 4096), (16, 4352, 4096), (4, 1536, 5120)]
+)
 @pytest.mark.parametrize("v2", [False, True])
-def test_pascal_gptq_grouped_matmul(m, v2):
+def test_pascal_gptq_grouped_matmul(m, k, n, v2):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (6, 0):
         pytest.skip("requires GP100")
 
-    k, n = 4352, 4096  # 34 groups leave two in the last four-group tile.
     rng = torch.Generator().manual_seed(73)
     shifts = torch.arange(0, 32, 4, dtype=torch.int32)
     raw = torch.randint(
@@ -101,3 +102,52 @@ def test_pascal_gptq_grouped_matmul(m, v2):
         cancel, packed, packed_zeros.cuda(), scales.cuda(), True, v2, 4
     )
     assert (residual[:, 2] == 2**-10).all()
+
+    if k == 1536:
+        device_zeros, device_scales = packed_zeros.cuda(), scales.cuda()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replayed = ops.gptq_gemm(
+                cancel, packed, device_zeros, device_scales, True, v2, 4
+            )
+        cancel.zero_()
+        graph.replay()
+        assert replayed.count_nonzero() == 0
+        cancel[:, -1] = 1
+        graph.replay()
+        torch.testing.assert_close(
+            replayed.cpu()[:, sample],
+            weights[:, -1].half().expand(m, -1),
+            rtol=0,
+            atol=0,
+        )
+
+        # A contiguous slice may start between 16-byte vector boundaries.
+        # Offset each vector input separately to cover both fallback paths.
+        for offset_activation in (True, False):
+            original = cancel if offset_activation else packed
+            offset = torch.empty(
+                original.numel() + 1, dtype=original.dtype, device=original.device
+            )[1:].view_as(original)
+            offset.copy_(original)
+            assert offset.is_contiguous() and offset.data_ptr() % 16 != 0
+            x_view = offset if offset_activation else cancel
+            w_view = packed if offset_activation else offset
+            actual = ops.gptq_gemm(
+                x_view, w_view, device_zeros, device_scales, True, v2, 4
+            )
+            torch.testing.assert_close(actual, replayed, rtol=0, atol=0)
+
+            offset_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(offset_graph):
+                captured = ops.gptq_gemm(
+                    x_view, w_view, device_zeros, device_scales, True, v2, 4
+                )
+            offset.zero_()
+            offset_graph.replay()
+            if offset_activation:
+                assert captured.count_nonzero() == 0
+            else:
+                # The last input is one, column 2 has zero-point 8 and scale 1.
+                # Replay must refresh its aligned clone from the changed weights.
+                assert (captured[:, 2] == -8).all()

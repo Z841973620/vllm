@@ -670,6 +670,87 @@ def test_pascal_mtp_padded_graph_replay() -> None:
     assert (out[5:] == 17).all().item()
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or current_platform.get_device_capability() != (6, 0),
+    reason="requires SM60 single-request segmented attention",
+)
+@pytest.mark.parametrize("query_cap,offset", [(1, 0), (4, 0), (4, 1)])
+def test_pascal_single_request_graph_ignores_padded_kv(
+    query_cap: int, offset: int
+) -> None:
+    """Replay ragged query counts and page tails with aligned and unaligned vectors."""
+    with torch.device("cuda"):
+        set_random_seed(192)
+        heads, dim, page = 6, 256, 800
+        q = torch.randn(query_cap + 1, heads, dim + offset, dtype=torch.float16)[
+            ..., offset:
+        ]
+        out = torch.full_like(q, 17)
+        cache = torch.randn(3, page, 1, 2 * dim + offset, dtype=torch.float16)
+        k, v = cache[..., offset:].split(dim, dim=-1)
+        table = torch.tensor([[2, 0, 1]], dtype=torch.int32)
+        lengths = torch.ones(1, dtype=torch.int32)
+        starts = torch.tensor([0, query_cap], dtype=torch.int32)
+        scratch = (64, heads, 16)
+        kwargs = dict(
+            q=q,
+            k=k,
+            v=v,
+            out=out,
+            cu_seqlens_q=starts,
+            max_seqlen_q=query_cap,
+            seqused_k=lengths,
+            max_seqlen_k=1601,
+            softmax_scale=dim**-0.5,
+            causal=True,
+            window_size=(-1, -1),
+            block_table=table,
+            softcap=0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            seq_threshold_3D=64,
+            num_par_softmax_segments=16,
+            softmax_segm_output=torch.empty((*scratch, dim)),
+            softmax_segm_max=torch.empty(scratch),
+            softmax_segm_expsum=torch.empty(scratch),
+        )
+        unified_attention(**kwargs)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            unified_attention(**kwargs)
+        original = cache.clone()
+        for count, length in (
+            (0, 0),
+            (query_cap, 1),
+            (1, 800),
+            (min(query_cap, 3), 801),
+        ):
+            cache.copy_(original)
+            if length % page:
+                cache[table[0, length // page].long(), length % page :].fill_(
+                    float("nan")
+                )
+            starts[1] = count
+            lengths.fill_(length)
+            out.fill_(17)
+            graph.replay()
+            if count:
+                keys = k[table[0].long()].reshape(-1, dim)[:length].float()
+                values = v[table[0].long()].reshape(-1, dim)[:length].float()
+                scores = (q[:count].float() @ keys.T) * dim**-0.5
+                visible = length - count + torch.arange(count)[:, None, None]
+                probs = scores.masked_fill(
+                    torch.arange(length) > visible, -torch.inf
+                ).softmax(-1)
+                reference = probs.nan_to_num() @ values
+                torch.testing.assert_close(
+                    out[:count].float(), reference, atol=2e-4, rtol=0.01
+                )
+            assert (out[count:] == 17).all().item()
+
+
 @pytest.mark.parametrize(
     "seq_lens", [[(1, 1328), (5, 18), (129, 463)], [(1, 523), (1, 37), (1, 2011)]]
 )

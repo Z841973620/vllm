@@ -307,3 +307,151 @@ PP 使用不命中的独立缓存盐，decode 复用相同盐。
 
 35B MoE 的本地文件只做读取核验，尚未复制到远端或进行整模性能验收。
 其 TP4 注意力为 4Q/1KV，MTP 专家没有量化，不能把本节 dense 结果外推到该模型。
+
+## opt2：单并发 decode 专项
+
+沿用 opt1 的 INT4-GPTQ 加载、MTP3 和 TP4；仍只生成 SM60 cubin。
+本轮不继续多并发矩阵。
+
+### 计算路径
+
+- 单请求、QL1 的 6Q/1KV、D256 注意力改为每 CTA 两个 query head、
+  两个 warp、8-token tile 和 128 个 KV 分段。
+- 单请求、QL4 新增原生 CUDA `_C.pascal_mtp_attention`。
+  每个 warp 计算一个 query，在六个 query head 间复用 K/V，使用
+  16-token tile 和 128 段。QK、softmax、PV 及跨段归约均为 FP32。
+  只在已验证的 SM60、FP16、causal、page800 布局启用，
+  其余情况保留原分派。未对齐指针或 stride 使用原生核内部的标量读取。
+  复用已有工作区，不扩大 KV cache 或 attention scratch。
+  256 段候选在两轮独立 32K 算子测量中均比 128 段慢约 34%，因此未选用。
+- 新增 `_C.pascal_fp16_projection`，按具体层前缀与 TP4 形状选择
+  MTP 的 FC、QKV、O、gate/up、down 投影，以及 GDN 的 BA 小投影。
+  MTP 使用 M1/M4，BA 使用 M4；M 由原生算子内部判断，其他行数回退
+  ATen matmul，保留动态图。沿用 LM head 的权重复用与 FP32 累加；
+  bias、batch-invariant、其他形状和其他 GPU 不启用此分派。
+- GPTQ 仅对 M4/K1536/N5120、INT4、group128 的输出投影增加窄路径。
+  对每个八元素 packed word 使用 half2，随即转换为 FP32 累加，
+  避免跨多个 word 的 FP16 抵消误差。v1/v2 零点格式均覆盖。
+- 四张全互联 SM60 的 FP16 custom all-reduce，在 5120 与 20480 元素
+  时分别采用 64 与 128 线程。保留原算法、FP32 求和顺序和 IPC 屏障；
+  其他元素数、设备和拓扑保留原配置。
+
+### 算子结果与验证
+
+以下是同设备 CUDA Graph 算子测量，不等于整模型收益。
+
+| 路径 | 条件 | opt1 → opt2 |
+| --- | --- | ---: |
+| Attention，含归约 | C1/QL1，4K | 252.26 → 45.52 µs |
+| Attention，含归约 | C1/QL4，4K | 111.97 → 98.03 µs |
+| Attention，含归约 | C1/QL1，32K | 1927.65 → 210.62 µs |
+| Attention，含归约 | C1/QL4，32K | 725.01 → 419.90 µs |
+| MTP 五类投影和 48 个 BA | 真实 TP0/TP3 权重，按每步调用数汇总 | 4.30–4.34 → 1.44–1.45 ms |
+| GPTQ 输出投影 | 八层真实权重轮换 | 24.9405 → 22.668 µs |
+| Custom all-reduce | 四卡，M1×5120 | 约 6.85 → 5.10 µs |
+| Custom all-reduce | 四卡，M4×5120 | 约 9.05 → 7.66 µs |
+
+GPTQ 同一热权重连续调用为 21.9055 → 21.854 µs，基本不变；
+轮换结果按每步 64 次调用估算仅节省约 0.145 ms，不应夸大为整模大幅提速。
+FP16 小投影按实际调用形状汇总约节省 2.87–2.89 ms/step；
+服务 trace 已确认这些分派实际生效。
+
+注意力通过 67 组 CUDA Graph 边界检查、20 项 GPU pytest、
+72 项 CPU 索引检查；正式安装包的 20 项 pytest 也全部通过。
+原生 partial、softmax 分母和 FakeTensor 路径均有检查。
+小投影正式安装包通过六项回归，覆盖独立 FP32 参考、CUDA Graph 重放、
+M7 回退、动态 M4/M7 单次编译、偏移视图和 bias/前缀分派。
+归约使用实际四卡 IPC 与公开算子检查，图重放时修改输入后所有 rank 结果一致。
+
+算子证据位于 `/data/build/pascal-opt-results/`、
+`/data/build/pascal-fp16-linear/` 和 `/data/build/pascal-ar-probe/`。
+
+### 启动缓存与上下文口径
+
+opt2 首次冷启动也因 KV 预算估算为 3.23 GiB 而退出，日志保留为
+`/data/build/qwen38-opt2-profile-cold.log`。它已完成本版本的 GDN 调优。
+vLLM 的 AOT 缓存键包含包版本；版本变化也会改变默认 Triton 缓存目录，
+即使内核调优键相同仍重新调优。后续在相同 P100、Triton 3.7.1、
+CUDA 12.2.140 和 Pascal PTX 补丁下，可在启动前显式设置持久
+`TRITON_CACHE_DIR`；不要在运行中改动缓存。本轮未以此改变测量配置。
+
+用户提供的数学题为“若曲线 y=e^x+x 在点 (0,1) 处的切线也是曲线
+y=ln(x+1)+a 的切线，求 a 的值”，正确结果为 a=ln2。
+直接请求包含 90 个输入 token；llama.cpp 日志包含 5,582 个输入 token。
+用户说明两者通过 Open WebUI 使用，额外部分可能来自其默认提示词；
+未取得完整 HTTP 请求，因此不将两者视为严格同上下文对照。
+
+### opt2 服务 trace
+
+补齐 GPTQ 非对齐视图保护前的 wheel（SHA256 前缀
+`c9ea4dda`）采集了八份真实服务 trace，每档上下文、每个 rank 均为五步。
+四个 rank 每卡命中 85 次原生 QL4 注意力和 10 次分组 QL1 注意力；
+FP16 投影每卡为 240 次 BA、50 次 MTP M1、25 次 MTP M4。
+
+下表先按每个 rank 独立求和，再取四卡中位；单位 ms/五步。
+各分类和中位数不能跨行直接相加作为端到端耗时。
+
+| 路径 | 4K opt1 → opt2 | 32K opt1 → opt2 |
+| --- | ---: | ---: |
+| 首个 kernel 开始至最后 kernel 结束 | 197.71 → 168.31 | 264.85 → 194.37 |
+| Attention，含分段归约 | 14.92 → 10.37 | 82.41 → 39.37 |
+| MTP 与 BA 的 FP16 投影 | 23.22 → 7.92 | 23.35 → 7.90 |
+| GPTQ，含清零与归约 | 63.14 → 64.24 | 64.79 → 64.29 |
+| LM head | 22.26 → 22.26 | 22.26 → 22.27 |
+| Custom all-reduce | 25.31 → 22.12 | 28.15 → 20.67 |
+
+GPTQ 整组没有一致提速，不能将微基准的 1.10 倍推广到所有量化层。
+四卡归约耗时还包含 rank 到达时差，不能全部归因于线程数。
+原始 trace 与分类结果位于 `/data/build/pascal-profile-opt2/` 和
+`/data/build/pascal-opt-results/opt2-profile-summary.json`。
+
+源码复核另外发现：连续 Tensor 的地址未必满足新核的 16 字节向量读取对齐。
+最终轮子对该特化形状补充对齐判断：偏移激活回旧核，偏移权重先 clone 对齐再回旧核。
+此保护仅针对上述窄分派，不宣称为其他旧 GPTQ 形状补齐所有非对齐支持。
+正常模型分配不增加 clone。回归覆盖两种偏移输入及修改底层数据后的 CUDA Graph 重放；
+最终产物的回归日志与服务验收单独保存，不与修复前 wheel 混用。
+
+### opt2 最终安装包验收
+
+最终 wheel 为 `0.32.0+cu122.sm60.opt2`，SHA256：
+`9ba75505f031ec49bed53f87377ef7998cda62d273879434608d240deb89bef6`。
+含 38 个 SM60 cubin，无 PTX；安装后的扩展和修改过的 Python 路由已与 wheel 对照。
+该安装包通过 8 项 GPTQ 回归和 26 项注意力/小投影回归，共 34 项。
+功能复测再次通过算术、中文、自动工具调用、12,034-token 检索和 Responses 存取。
+
+最终服务重新启动，正式测试期间未调用 profiler；参数仍为 TP4、FP16、MTP3、
+max_model_len=262144、max_num_seqs=8、max_num_batched_tokens=8192。
+每档一次预热后正式测三轮，下表均为中位数，单位 token/s。
+
+| 输入 token | 原版 PP | opt2 PP | 原版 decode | opt2 decode | opt2 decode 范围 | opt2 MTP 接受率 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4096 | 727.599 | 823.901 | 22.518 | 85.268 | 84.498–85.775 | 50.98% |
+| 32768 | 459.557 | 462.461 | 3.798 | 69.483 | 69.007–69.535 | 53.54% |
+
+PP 使用每次独立缓存盐，全部缓存命中为零。decode 重放相同盐，4K/32K
+分别命中 3200/31200 个输入 token；剩余 896/1568 个 token 的重算计入 TTFT，
+不计入 decode 时间窗。每次实际输出 256 token，decode 使用首、末 SSE 之间
+255 个实际输出 token 的时间，不将被拒绝的草稿计入输出。
+
+4096-token 三轮输出彼此一致，其中 3/3 与原版单并发输出文本完全相同。
+32768-token 三轮输出彼此一致，其中 0/3 与原版单并发输出文本完全相同。
+这不是逐位等价承诺；内核通过独立 FP32 数值检查，服务输出通过上述功能检查。
+32K 的 MTP 接受率也有变化，因此端到端速度变化不能全部解释为单步 kernel 提速。
+
+用户数学题的最终补充测量如下；输入均为 90 token，不附加猜测的 Open WebUI 系统内容。
+
+| 温度 / top-p / top-k | 输出 token | decode token/s | MTP 接受率 |
+| --- | ---: | ---: | ---: |
+| 0.6 / 0.95 / 20 | 838 | 110.241 | 71.95% |
+| 1.0 / 0.95 / 20 | 839 | 100.394 | 61.79% |
+
+两次均得到 a=ln2。温度 0.6 的最终 838-token 输出与原版逐字相同，
+该相同短输入样例的 decode 从原版 59.960 提升至 110.241 token/s。
+温度 1.0 输出 839 token；修复前自然输出样例曾出现不同长度，因此仍需区分输入、输出和采样设置。
+
+最终原始记录与汇总：
+`/data/build/bench-sm60-context/20261202T201723Z-raw.jsonl`、
+`/data/build/bench-sm60-context/20261202T201723Z-summary.json`。
+独立审计：`/data/build/pascal-opt-results/opt2-independent-benchmark-audit-final.json`。
+修复前的三轮和 trace 另存，未纳入本表。最终服务仍运行；完整 262K 请求、
+SM61、35B MoE 与多并发性能仍未验收。

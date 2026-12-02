@@ -108,7 +108,10 @@ tl = SimpleNamespace(
     full=op(np.full),
     dot=lambda a, b: tile(np.asarray(a, np.float32) @ np.asarray(b, np.float32)),
 )
-triton = SimpleNamespace(next_power_of_2=lambda n: 1 << (int(n) - 1).bit_length())
+triton = SimpleNamespace(
+    cdiv=lambda a, b: (a + b - 1) // b,
+    next_power_of_2=lambda n: 1 << (int(n) - 1).bit_length(),
+)
 float8_info = SimpleNamespace(min=-448.0, max=448.0)
 TILE_SIZE = 16
 
@@ -208,6 +211,7 @@ def verify(q_lens, kv_lens, d, heads, segmented, window):
             segmented,
             segments,
             *scratch,
+            True,  # SM60
         )
     np.testing.assert_array_equal(counts, 1)
     ref = np.empty(q.shape, np.float32)
