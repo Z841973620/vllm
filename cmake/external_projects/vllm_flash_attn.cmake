@@ -110,6 +110,18 @@ else()
       file(MAKE_DIRECTORY \${DST_DIR})
       file(READ \${SRC_FILE} FILE_CONTENTS)
       string(REPLACE \"flash_attn.cute\" \"vllm.vllm_flash_attn.cute\" FILE_CONTENTS \"\${FILE_CONTENTS}\")
+      # SM110 (Thor) is CUDA 13's renamed SM101 and shares the SM100 tcgen05
+      # family. FA4 CuTe already routes 11.x through the SM100 kernel and
+      # threads the FP8 descale tensors for arch // 10 in [10, 11]; its FP8
+      # gate is the one check that was never widened past SM100.
+      string(ASCII 34 FA4_Q)
+      set(FA4_FP8_GATE \"assert arch // 10 == 10, \${FA4_Q}FP8 is only supported on SM100 (compute capability 10.x) for FA4 CuTe.\${FA4_Q}\")
+      string(FIND \"\${FILE_CONTENTS}\" \"\${FA4_FP8_GATE}\" FA4_FP8_GATE_AT)
+      if(NOT FA4_FP8_GATE_AT STREQUAL \"-1\")
+        string(REPLACE \"\${FA4_FP8_GATE}\" \"assert arch // 10 in [10, 11], \${FA4_Q}FP8 is supported on SM100/SM110 (compute capability 10.x/11.x) for FA4 CuTe.\${FA4_Q}\" FILE_CONTENTS \"\${FILE_CONTENTS}\")
+      elseif(REL_PATH STREQUAL \"interface.py\")
+        message(WARNING \"FA4 CuTe FP8 SM100-only gate not found in \${SRC_FILE}; SM110 keeps asserting on an FP8 KV cache\")
+      endif()
       file(WRITE \${DST_FILE} \"\${FILE_CONTENTS}\")
     endforeach()
   " COMPONENT _vllm_fa4_cutedsl_C)
