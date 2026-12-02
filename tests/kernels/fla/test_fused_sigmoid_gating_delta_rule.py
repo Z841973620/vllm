@@ -197,3 +197,53 @@ def test_fused_sigmoid_gating_delta_rule_update_spec(
     torch.testing.assert_close(
         last_recurrent_state, last_recurrent_state_ref, atol=1e-2, rtol=1e-2
     )
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.is_device_capability(60)),
+    reason="The packed Qwen MTP path targets GP100.",
+)
+@pytest.mark.parametrize("lengths", [(1,), (4, 2)])
+def test_gp100_packed_mtp_state_and_output(lengths: tuple[int, ...]) -> None:
+    set_random_seed(17)
+    num_tokens = sum(lengths)
+    # The QKV projection shares storage with Z, which follows the V columns.
+    projection = torch.randn(num_tokens, 4096, dtype=torch.float16, device=DEVICE)
+    q, k, v = [
+        part.unflatten(-1, (-1, 128)).unsqueeze(0)
+        for part in projection[:, :2560].split((512, 512, 1536), dim=-1)
+    ]
+    num_requests = len(lengths)
+    num_states = num_requests * 4
+    slots = torch.randperm(num_states, device=DEVICE, dtype=torch.int32).reshape(-1, 4)
+    cu = torch.tensor((0, *lengths), device=DEVICE).cumsum(0, dtype=torch.int32)
+    state = torch.randn(num_states + 1, 12, 128, 128, device=DEVICE) * 0.1
+    kwargs = dict(
+        A_log=torch.randn(12, device=DEVICE),
+        a=torch.randn(num_tokens, 12, device=DEVICE, dtype=torch.float16),
+        b=torch.randn(num_tokens, 12, device=DEVICE, dtype=torch.float16),
+        dt_bias=torch.randn(12, device=DEVICE, dtype=torch.float16),
+        cu_seqlens=cu,
+        ssm_state_indices=slots + 1,
+        num_accepted_tokens=torch.arange(1, num_requests + 1, device=DEVICE),
+        use_qk_l2norm_in_kernel=True,
+    )
+    expected, expected_state = fused_sigmoid_gating_delta_rule_update(
+        **kwargs,
+        q=q.contiguous(),
+        k=k.contiguous(),
+        v=v.contiguous(),
+        initial_state=state.clone(),
+    )
+    dest = torch.empty_like(v, memory_format=torch.contiguous_format)
+    out, actual_state = fused_sigmoid_gating_delta_rule_update(
+        **kwargs,
+        q=q,
+        k=k,
+        v=v,
+        packed_decode_out=dest,
+        initial_state=state,
+    )
+    assert out.data_ptr() == dest.data_ptr()
+    torch.testing.assert_close(out, expected, atol=6e-4, rtol=1e-3)
+    torch.testing.assert_close(actual_state, expected_state, atol=6e-4, rtol=1e-3)

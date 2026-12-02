@@ -255,3 +255,71 @@ def test_fp32_head_e2e_no_nan():
                 assert math.isfinite(position[token_id].logprob)
                 # No returned logprob is NaN.
                 assert not any(math.isnan(lp.logprob) for lp in position.values())
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (6, 0),
+    reason="requires GP100",
+)
+@torch.inference_mode()
+def test_gp100_lm_head_projection(default_vllm_config):
+    """Validate the Pascal operator through logits processing and graph replay."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from vllm import _custom_ops  # noqa: F401 - load the fake registration
+
+    torch.manual_seed(12)
+    n, k = 62080, 5120
+    device = torch.device("cuda")
+    weight = torch.randn(n, k, dtype=torch.float16, device=device) * 0.02
+    head = _fake_lm_head(weight)
+    processor = _build_processor(n)
+    op = torch.ops._C.pascal_lm_head
+    assert processor.use_gp100_lm_head
+
+    for m in (1, 2, 4, 8, 16):
+        x = torch.zeros(m, k, device=device, dtype=torch.float16)
+        columns = torch.arange(m, device=device) * 307 + 1
+        x[torch.arange(m, device=device), columns] = 1
+        got = processor._apply_head(head, x, None)
+        torch.testing.assert_close(got, weight[:, columns].T, atol=0, rtol=0)
+
+    x = torch.randn(4, k + 1, device=device, dtype=torch.float16)[:, :k]
+    with pytest.raises(RuntimeError, match="contiguous"):
+        op(x, weight)
+    with pytest.raises(RuntimeError, match="M=1, 2, 4, 8 or 16"):
+        op(x[:3].contiguous(), weight)
+    with pytest.raises(RuntimeError, match="expects FP16"):
+        op(x.float(), weight)
+    with pytest.raises(RuntimeError, match="62080, 5120"):
+        op(x.contiguous(), weight[:1])
+
+    # A contiguous storage-offset view needs a copy before a vectorized load.
+    storage = torch.empty(4 * k + 1, device=device, dtype=torch.float16)
+    x = storage[1:].view(4, k).normal_()
+    torch.testing.assert_close(op(x, weight), op(x.clone(), weight), atol=0, rtol=0)
+
+    shifted = torch.empty(n * k + 1, dtype=weight.dtype, device=device)[1:].view(n, k)
+    shifted.copy_(weight)
+    torch.testing.assert_close(op(x, shifted), op(x, weight), atol=0, rtol=0)
+    del shifted
+
+    with FakeTensorMode() as mode:
+        fake = op(mode.from_tensor(x), mode.from_tensor(weight))
+        assert fake.shape == (4, n) and fake.dtype == torch.float16
+
+    run = torch.compile(
+        lambda a: processor._apply_head(head, a, None), backend="eager", fullgraph=True
+    )
+    x = x.clone()
+    run(x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run(x)
+    x.normal_()
+    graph.replay()
+    # Compare distributed rows of the shard to an independent FP32 product.
+    expected = x.cpu().float() @ weight[::127].cpu().float().T
+    torch.testing.assert_close(
+        out[:, ::127].cpu().float(), expected, atol=0.004, rtol=0.001
+    )

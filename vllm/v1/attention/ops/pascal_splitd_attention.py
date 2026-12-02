@@ -5,8 +5,8 @@
 Without tensor cores Triton stages dot operands through shared memory. At
 head size 512, a 16x512 FP32 query and a 512x16 FP32 key tile together
 exceed the 48 KiB per-block limit. Prefill splits the head dimension in
-half and reloads queries inside the loop. Single-token decode uses explicit
-FP32 multiply-and-reduce over each group of query heads.
+half and reloads queries inside the loop. Decode and short MTP verification
+use FP32 multiply-and-reduce over each group of query heads.
 
 Adapted from qr0n/p100-vllm, commit 79788a036ac17edbd718bd272b12da11c1913ece.
 """
@@ -304,6 +304,7 @@ def kernel_pascal_decode_attention(
     num_query_heads: tl.constexpr,
     num_queries_per_kv: tl.constexpr,
     QP: tl.constexpr,  # next_power_of_2(num_queries_per_kv)
+    MAX_QUERY_LEN: tl.constexpr,
     block_table_stride: tl.int64,
     query_stride_0: tl.int64,
     query_stride_1: tl.int64,
@@ -329,16 +330,22 @@ def kernel_pascal_decode_attention(
     segm_max_ptr=None,
     segm_expsum_ptr=None,
 ):
-    """One query token per sequence (pure decode). No tl.dot: with 1 token
-    only num_queries_per_kv rows are real, and Pascal's FMA-lowered dot pads
-    them to 16, so explicit multiply-and-reduce does 2-8x less work."""
-    seq_idx = tl.program_id(0)
+    """Compute one packed query token and KV head per segment, in FP32."""
+    seq_idx = tl.program_id(0) // MAX_QUERY_LEN
+    query_pos = tl.program_id(0) % MAX_QUERY_LEN
     kv_head_idx = tl.program_id(1)
     segm_idx = tl.program_id(2) if IS_3D else 0
-    token_idx = tl.load(query_start_loc_ptr + seq_idx)
-    if tl.load(query_start_loc_ptr + seq_idx + 1) == token_idx:
+    start = tl.load(query_start_loc_ptr + seq_idx)
+    end = tl.load(query_start_loc_ptr + seq_idx + 1)
+    token_idx = start + query_pos
+    if token_idx >= end:
         return
     seq_len = tl.load(seq_lens_ptr + seq_idx)
+    if seq_len <= 0:
+        return
+    # The reducer uses the full sequence length to locate segment boundaries.
+    # A verification query may only see its own position and earlier proposals.
+    visible_len = seq_len if MAX_QUERY_LEN == 1 else seq_len - (end - token_idx - 1)
 
     if IS_3D:
         # Same segment split as reduce_segments (keyed on TILE).
@@ -350,8 +357,9 @@ def kernel_pascal_decode_attention(
     else:
         tile_lo = 0
         tile_hi = cdiv_fn(seq_len, TILE)
+    tile_hi = tl.minimum(tile_hi, cdiv_fn(visible_len, TILE))
     if SLIDING_WINDOW > 0:
-        first_key = tl.maximum(seq_len - SLIDING_WINDOW, 0)
+        first_key = tl.maximum(visible_len - SLIDING_WINDOW, 0)
         tile_lo = tl.maximum(tile_lo, first_key // TILE)
     else:
         first_key = 0
@@ -378,7 +386,7 @@ def kernel_pascal_decode_attention(
 
     for j in range(tile_lo, tile_hi):
         pos = j * TILE + offs_t
-        t_ok = (pos < seq_len) & (pos >= first_key)
+        t_ok = (pos < visible_len) & (pos >= first_key)
         blk = tl.load(bt + pos // BLOCK_SIZE, mask=t_ok, other=0).to(tl.int64)
         slot = (pos % BLOCK_SIZE).to(tl.int64)
         kv_mask = t_ok[:, None] & d_ok[None, :]

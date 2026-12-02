@@ -562,6 +562,114 @@ def test_pascal_paged_fp16_attention(
     )
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or current_platform.get_device_capability() != (6, 0),
+    reason="requires the SM60 MTP attention backend",
+)
+@pytest.mark.parametrize(
+    "head_size,seq_lens,workspace_rows,window",
+    [
+        (256, [(4, 33), (0, 0), (2, 17), (3, 65), (1, 16)], 16, None),
+        (512, [(2, 9), (0, 0), (1, 19)], 4, 5),
+        (256, [(3, 17), (2, 33), (0, 0), (1, 63)], 8, 7),
+        (256, [(4, 33), (0, 0), (3, 65)], 3, None),  # insufficient scratch
+    ],
+)
+def test_pascal_causal_mtp_segments(
+    head_size: int,
+    seq_lens: list[tuple[int, int]],
+    workspace_rows: int,
+    window: int | None,
+) -> None:
+    """Ragged proposals mask future tokens across segment and page boundaries."""
+    test_triton_unified_attn(
+        seq_lens=seq_lens,
+        num_heads=(12, 2),
+        head_size=head_size,
+        sliding_window=window,
+        dtype=torch.float16,
+        block_size=16,
+        soft_cap=4.0,
+        num_blocks=32,
+        q_dtype=None,
+        seq_threshold_3D=workspace_rows,
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or current_platform.get_device_capability() != (6, 0),
+    reason="requires the SM60 MTP attention backend",
+)
+def test_pascal_mtp_padded_graph_replay() -> None:
+    """A captured graph can replay different packed requests and 800-token pages."""
+    device = torch.device(DEVICE_TYPE)
+    set_random_seed(42)
+    heads, dim, block, segments = 6, 256, 800, 16
+    q = torch.randn(8, heads, dim, device=device, dtype=torch.float16)
+    cache = torch.randn(12, 1, block, 2 * dim, device=device, dtype=torch.float16)
+    k, v = cache.transpose(1, 2).split(dim, dim=-1)
+    table = torch.randperm(12, device=device).int().view(4, 3)
+    out = torch.full_like(q, 17)
+    offsets = torch.tensor([0, 4, 4, 6, 6], device=device, dtype=torch.int32)
+    lengths = torch.ones(4, device=device, dtype=torch.int32)
+    scratch_shape = (8, heads, segments)
+    kwargs = dict(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=offsets,
+        max_seqlen_q=4,
+        seqused_k=lengths,
+        max_seqlen_k=1601,
+        softmax_scale=dim**-0.5,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=table,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        seq_threshold_3D=8,
+        num_par_softmax_segments=segments,
+        softmax_segm_output=torch.empty((*scratch_shape, dim), device=device),
+        softmax_segm_max=torch.empty(scratch_shape, device=device),
+        softmax_segm_expsum=torch.empty(scratch_shape, device=device),
+    )
+    unified_attention(**kwargs)
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        unified_attention(**kwargs)
+
+    # Full-graph capture sets every KV length to one, even when four
+    # proposal queries share it. Only the final query can see the first key.
+    graph.replay()
+    assert torch.count_nonzero(out[[0, 1, 2, 4]]).item() == 0
+    assert (out[6:] == 17).all().item()
+
+    query_lens, kv_lens = [2, 0, 3, 0], [1601, 0, 802, 0]
+    offsets.copy_(torch.tensor([0, 2, 2, 5, 5], device=device))
+    lengths.copy_(torch.tensor(kv_lens, device=device))
+    out.fill_(17)
+    graph.replay()
+    # ref_paged_attn constructs its masks on the default device.
+    with torch.device(device):
+        reference = ref_paged_attn(
+            q[:5].float(),
+            k.float(),
+            v.float(),
+            query_lens,
+            kv_lens,
+            table,
+            dim**-0.5,
+        )
+    torch.testing.assert_close(out[:5].float(), reference, atol=2e-4, rtol=0.01)
+    assert (out[5:] == 17).all().item()
+
+
 @pytest.mark.parametrize(
     "seq_lens", [[(1, 1328), (5, 18), (129, 463)], [(1, 523), (1, 37), (1, 2011)]]
 )

@@ -58,6 +58,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     IS_CONTINUOUS_BATCHING: tl.constexpr,
     IS_SPEC_DECODING: tl.constexpr,
     IS_KDA: tl.constexpr,
+    PACKED_TOKEN_STRIDE: tl.constexpr = 0,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -80,9 +81,11 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     o_k = i_k * BK + tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
 
-    p_q = q + (bos * H + i_h) * K + o_k
-    p_k = k + (bos * H + i_h) * K + o_k
-    p_v = v + (bos * HV + i_hv) * V + o_v
+    stride_qk = PACKED_TOKEN_STRIDE if PACKED_TOKEN_STRIDE else H * K
+    stride_v = PACKED_TOKEN_STRIDE if PACKED_TOKEN_STRIDE else HV * V
+    p_q = q + bos * stride_qk + i_h * K + o_k
+    p_k = k + bos * stride_qk + i_h * K + o_k
+    p_v = v + bos * stride_v + i_hv * V + o_v
 
     p_A_log = A_log + i_hv
     if not IS_KDA:
@@ -170,10 +173,10 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
         # Update pointers for next timestep
-        p_q += H * K
-        p_k += H * K
+        p_q += stride_qk
+        p_k += stride_qk
         p_o += HV * V
-        p_v += HV * V
+        p_v += stride_v
         p_b += HV
         p_a += HV
 
@@ -196,6 +199,7 @@ def fused_sigmoid_gating_delta_rule_update(
     num_accepted_tokens: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
     is_kda: bool = False,
+    packed_decode_out: torch.Tensor | None = None,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -222,7 +226,25 @@ def fused_sigmoid_gating_delta_rule_update(
     else:
         assert scale > 0, "scale must be positive"
 
-    o = q.new_empty(NK, *v.shape)
+    if packed_decode_out is None:
+        q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+        packed_stride = 0
+        o = q.new_empty(NK, *v.shape)
+    else:
+        # Q/K/V point into the same token-major convolution output. Only their
+        # token stride differs from the contiguous layouts used above.
+        assert B == NK == 1 and cu_seqlens is not None and not is_kda
+        # PyTorch may canonicalize the unused token stride of singleton views.
+        assert T <= 1 or q.stride(1) == k.stride(1) == v.stride(1)
+        assert q.stride()[2:] == k.stride()[2:] == (K, 1)
+        assert v.stride()[2:] == (V, 1)
+        assert packed_decode_out.shape == v.shape and packed_decode_out.is_contiguous()
+        packed_stride = q.stride(1)
+        o = packed_decode_out.unsqueeze(0)
+        if N <= 4:
+            # GP100: expose more value tiles when only a few requests are live.
+            BV, num_warps = 4, 1
+            NV = triton.cdiv(V, BV)
     if inplace_final_state:
         final_state = initial_state
     else:
@@ -246,9 +268,9 @@ def fused_sigmoid_gating_delta_rule_update(
         dt_bias=dt_bias,
         beta=beta,
         threshold=threshold,
-        q=q.contiguous(),
-        k=k.contiguous(),
-        v=v.contiguous(),
+        q=q,
+        k=k,
+        v=v,
         o=o,
         h0=initial_state,
         ht=final_state,
@@ -272,6 +294,7 @@ def fused_sigmoid_gating_delta_rule_update(
         INPLACE_FINAL_STATE=inplace_final_state,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         IS_KDA=is_kda,
+        PACKED_TOKEN_STRIDE=packed_stride,
         num_warps=num_warps,
         num_stages=num_stages,
     )

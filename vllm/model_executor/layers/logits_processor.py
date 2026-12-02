@@ -8,6 +8,7 @@ from functools import cache
 import torch
 import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     tensor_model_parallel_all_gather,
@@ -94,6 +95,12 @@ class LogitsProcessor(PluggableLayer):
         # required for RL training-inference consistency.
         model_config = get_current_vllm_config().model_config
         self.head_dtype = model_config.head_dtype if model_config is not None else None
+        self.use_gp100_lm_head = (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability(60)
+            and not envs.VLLM_BATCH_INVARIANT
+            and hasattr(torch.ops._C, "pascal_lm_head")
+        )
 
     def forward(
         self,
@@ -141,6 +148,23 @@ class LogitsProcessor(PluggableLayer):
     ) -> torch.Tensor:
         """Project hidden states through the lm_head, honoring head_dtype."""
         if self.head_dtype is None or self.head_dtype == hidden_states.dtype:
+            if (
+                self.use_gp100_lm_head
+                and embedding_bias is None
+                and type(lm_head.quant_method)
+                in (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+                and hidden_states.is_cuda
+                and hidden_states.dtype == torch.float16
+                and hidden_states.ndim == 2
+                and hidden_states.shape[0] in (1, 2, 4, 8, 16)
+                and hidden_states.shape[1] == 5120
+                and hidden_states.is_contiguous()
+                and lm_head.weight.shape == (62080, 5120)
+                and lm_head.weight.dtype == torch.float16
+                and lm_head.weight.device == hidden_states.device
+                and lm_head.weight.is_contiguous()
+            ):
+                return torch.ops._C.pascal_lm_head(hidden_states, lm_head.weight)
             return lm_head.quant_method.apply(
                 lm_head, hidden_states, bias=embedding_bias
             )

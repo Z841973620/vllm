@@ -198,3 +198,112 @@ export PATH="/data/build/vllm/.venv/bin:$CUDA_HOME/bin:/root/.local/bin:$PATH"
   --trust-remote-code --enable-per-request-metrics --enable-responses-store \
   --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
 ```
+
+## opt1：MTP decode 内核优化
+
+本轮仍读取 INT4-GPTQ 的 compressed-tensors 权重。未转换 GGUF，也未改动本地仓库或模型。
+原始 `0.32.0+cu122.sm60` 轮子保留在
+`/data/build/releases/0.32.0+cu122.sm60/`。优化轮子的版本为
+`0.32.0+cu122.sm60.opt1`，架构仍只编译 SM60。
+
+### 内核改动及适用范围
+
+- MTP 的 2–4 个验证 query 使用 KV 分段注意力，按真实 query 位置进行 causal mask。
+  索引以 packed token 为单位，并处理 CUDA Graph 的空请求、padding 和无可见 key 的行。
+  27B 的 6Q/1KV、D256 路径使用 2 warps、4-token KV tile；复用原先的
+  64 行 × 16 段工作区，根据实际 query 数使用最多 64 段，不扩大工作区。
+- GDN 的纯 MTP 路径直接读取卷积输出中的 Q/K/V 视图并写入预分配输出。
+  在 SM60、FP16、TP 局部 Hk4/Hv12/D128 的已测布局上启用。
+  接受长度、回滚状态、L2 归一化与 sigmoid gate 的语义保持不变。
+- 新增原生 CUDA `_C.pascal_lm_head`，按 warp 连续读取一行词表权重，
+  在多个输入 token 之间复用读取。乘积、局部累加和 warp 归约均使用 FP32，
+  最后转换为 FP16。仅对 SM60、无 bias、未量化的连续
+  `[62080,5120]` 权重和 M=1/2/4/8/16 启用，其余形状继续走原路径。
+  相同读取设计的短 HFMA2 累加候选没有速度优势，误差更大，因此未采用。
+- GPTQ 的直接计算路径不再申请未使用的完整 FP16 反量化矩阵。
+  计算内核保持原版。尝试的分组 HFMA2 新核在
+  `128 + 2^-10 - 128` 抵消输入上丢失小项；改为每个 packed word 转 FP32
+  后，真实 gate/up 权重上比原核慢约 3%–4%，因此撤回该计算候选。
+
+### 算子验证
+
+下列计时使用一张 P100、真实 TP4 形状、CUDA Graph 重放；不代表整模型 token/s。
+
+| 算子 | 输入 | 原路径 → 新路径 |
+| --- | --- | --- |
+| 分页注意力 | C1，QL4，4K KV，真实交错 K/V，页长 800 | 4.610 → 0.114 ms |
+| 分页注意力 | C1，QL4，32K KV，同上 | 33.118 → 0.711 ms |
+| 分页注意力 | C2，QL4，32K KV，同上 | 33.218 → 1.352 ms |
+| 分页注意力 | C4，QL4，32K KV，同上 | 33.224 → 2.642 ms |
+| GDN 重排、递推、写回 | C1，QL4，FP32 状态 | 29.033 → 10.794 µs |
+| GDN 重排、递推、写回 | C4，QL4，FP32 状态 | 53.008 → 33.316 µs |
+| LM head | 真权重，M1 | 1.704 → 1.064 ms |
+| LM head | 真权重，M2 | 5.593 → 1.082 ms |
+| LM head | 真权重，M4 | 5.518 → 1.252 ms |
+| LM head | 真权重，M8 | 5.648 → 2.220 ms |
+| LM head | 真权重，M16 | 5.642 → 4.163 ms |
+
+注意力六组完整对照的最大绝对误差为 4.475e-5，并通过 17 项 GPU 回归，
+包括真实交错 K/V、重排页、空序列和 CUDA Graph 重放修改元数据。
+GDN 七组独立参考检查中，新旧 FP16 输出最大差为 3.82e-6，FP32 状态为 1.20e-7。
+LM head 对每个样本的全部 62,080 个输出列使用独立 CPU FP32 参考，
+相对 L2 误差约 2.08e-4，最大绝对误差不超过 0.00387，
+已测样本 top-1 一致。公开算子还覆盖错形状、错 dtype、非连续输入、
+未对齐连续视图、FakeTensor、torch.compile 和 CUDA Graph。
+
+重现入口位于 `benchmarks/kernels/benchmark_pascal_mtp_attention.py`、
+`benchmark_pascal_lm_head.py` 和 `benchmark_pascal_gptq.py`。
+实测及候选取舍记录位于远端 `/data/build/pascal-opt-results/`、
+`/data/build/pascal-lmhead/` 和 `/data/build/gptq-sm60/`。
+
+### 整模型 profile 的原始瓶颈
+
+相同 TP4、MTP3 配置的原版轮子，各采集 5 个稳定 decode step。
+rank 0 的 4K trace 中，原串行 split-D 注意力占 GPU kernel 总时间的
+64.70%；32K 为 92.91%。相同 5 步中，target 与 draft 的 LM head 合计约
+52.2 ms。trace 与汇总分别在 `/data/build/pascal-profile-baseline/` 和
+`/data/build/pascal-profile-baseline-summary.jsonl`。
+这些占比是 kernel 累计时长，不包含全部主机间隙，不能直接当作端到端提速。
+
+优化轮子首次冷启动完成了编译和 CUDA Graph 捕获，但内存 profiler 给出
+3.23 GiB KV 预算，低于 262,144 长度所需的 4.45 GiB，因容量检查退出。
+日志保留在 `/data/build/qwen38-opt1-profile-cold.log`。
+
+热缓存重启使用完全相同的服务参数，AOT 编译加载约 1.36 秒；引擎初始化总计约
+104 秒。每卡 KV 预算为 5.90 GiB，实际 CUDA Graph 内存约 0.47 GiB，
+通过了 262,144 最大上下文的容量检查。该容量检查不等于完整长度请求的实测。
+
+功能复测通过算术、中文指令、自动工具调用、12,034-token 检索和 Responses 存取。
+另一个自然思考数学题使用 90-token 输入，原版与 opt1 生成完全相同的 838-token
+文本，MTP 接受率均为 71.9497%；流式实测 decode 为 59.960 → 93.958 token/s。
+此项是短输入补充样例，不能用于比较用户提供的 5,582-token llama.cpp 请求。
+对照证据为 `/data/build/pascal-opt-results/math-ab-comparison.json`。
+
+### 单并发第一轮服务结果与后续范围
+
+用户要求先集中优化单并发，原三轮多并发矩阵在首轮中止。
+已完成的单并发固定提示结果如下，均为单次正式测量，不能称为三轮中位数。
+每个 decode 请求输出 256 个 token；计数使用 SSE 的实际 token 增量，
+PP 使用不命中的独立缓存盐，decode 复用相同盐。
+
+| 输入长度 | 原版 decode 三轮中位 | opt1 decode 单次 | opt1 prefill 单次 |
+| --- | ---: | ---: | ---: |
+| 4096 | 22.518 | 66.062 | 813.543 |
+| 32768 | 3.798 | 44.378 | 458.347 |
+
+单位均为 token/s。该固定工程记录提示与自然思考数学题分别统计。
+原始 opt1 数据为
+`/data/build/bench-sm60-context/20261202T191737Z-raw.jsonl`；
+独立计数审计见
+`/data/build/pascal-opt-results/opt1-independent-benchmark-audit.json`。
+后续多并发比较应待单并发达到预期后进行。
+
+实际 opt1 C1 trace 的四个 rank 均观察到每五步 5 次
+`gp100_lm_head<4>` 和 15 次 `gp100_lm_head<1>`。
+按各 rank 独立统计后取四卡中位，4K 五步 GPU kernel 时间跨度
+582.36 → 197.71 ms，32K 为 3076.06 → 264.85 ms；
+其中 attention 含归约为 360.10 → 14.92 ms 与 2840.65 → 82.41 ms。
+此处时间跨度与主机事件等待重叠，不能相加。
+
+35B MoE 的本地文件只做读取核验，尚未复制到远端或进行整模性能验收。
+其 TP4 注意力为 4Q/1KV，MTP 专家没有量化，不能把本节 dense 结果外推到该模型。

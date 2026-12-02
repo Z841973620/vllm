@@ -633,6 +633,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.enable_packed_recurrent_decode = (
             envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
         )
+        self.use_gp100_packed_spec_update = (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability(60)
+            and self.speculative_config is not None
+            and not self.gqa_interleaved_layout
+            and vllm_config.model_config.dtype == torch.float16
+            and self.head_k_dim == self.head_v_dim == 128
+            and self.num_k_heads // self.tp_size == 4
+            and self.num_v_heads // self.tp_size == 12
+        )
         self.gdn_decode_kernel = envs.VLLM_GDN_DECODE_KERNEL.strip().lower()
         if self.gdn_decode_kernel == "cuda" and current_platform.is_cuda_alike():
             reason = self._fused_gdn_decode_unsupported_reason(vllm_config)
@@ -1607,7 +1617,24 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             mixed_qkv_non_spec = None
 
-        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
+        packed_spec_out = None
+        if (
+            mixed_qkv_spec is not None
+            and attn_metadata.num_prefills == attn_metadata.num_decodes == 0
+            and self.use_gp100_packed_spec_update
+            and mixed_qkv_spec.stride(-1) == 1
+        ):
+            # Preserve the convolution's token stride, including the Z columns
+            # in the original projection when convolution overwrites its input.
+            key_width = self.key_dim // self.tp_size
+            value_width = self.value_dim // self.tp_size
+            q, k, v = mixed_qkv_spec.split([key_width, key_width, value_width], dim=-1)
+            query_spec = q.unflatten(-1, (-1, self.head_k_dim)).unsqueeze(0)
+            key_spec = k.unflatten(-1, (-1, self.head_k_dim)).unsqueeze(0)
+            value_spec = v.unflatten(-1, (-1, self.head_v_dim)).unsqueeze(0)
+            packed_spec_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
+        else:
+            query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
 
         # Split mixed non-spec-decode+prefill to process independently
         split_non_spec = (
@@ -1689,8 +1716,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     ssm_state_indices=spec_state_indices_tensor,
                     num_accepted_tokens=num_accepted_tokens,
                     use_qk_l2norm_in_kernel=True,
+                    packed_decode_out=packed_spec_out,
                 )
             )
+            if packed_spec_out is not None:
+                return
         else:
             core_attn_out_spec, last_recurrent_state = None, None
 

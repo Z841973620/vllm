@@ -717,8 +717,12 @@ def reduce_segments(
     USE_FP8: tl.constexpr,  # bool
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
+    GUARD_PADDING: tl.constexpr = False,
 ):
     query_token_idx = tl.program_id(0)
+    if GUARD_PADDING:  # noqa: SIM102 - compile out the runtime check
+        if query_token_idx >= tl.load(query_start_len_ptr + num_seqs):
+            return
     query_head_idx = tl.program_id(1)
 
     seq_idx = find_seq_idx(
@@ -727,6 +731,10 @@ def reduce_segments(
 
     # sequence len for this particular sequence
     seq_len = tl.load(seq_lens_ptr + seq_idx)
+
+    if GUARD_PADDING:  # noqa: SIM102 - compile out the runtime check
+        if seq_len <= 0:
+            return
 
     # number of segments for this particular sequence
     num_segments = NUM_SEGMENTS_PER_SEQ
@@ -747,6 +755,10 @@ def reduce_segments(
     )
     segm_max = tl.load(segm_max_ptr + segm_offset, mask=segm_mask, other=float("-inf"))
     overall_max = tl.max(segm_max)
+    if GUARD_PADDING:
+        # Capture uses seq_len=1 even for four proposal queries. Leading
+        # placeholder queries have no visible key in any segment.
+        overall_max = tl.where(overall_max == float("-inf"), 0.0, overall_max)
 
     # load and rescale segment exp sums
     segm_expsum = tl.load(segm_expsum_ptr + segm_offset, mask=segm_mask, other=0.0)
@@ -1051,23 +1063,24 @@ def unified_attention(
     # 2. The batch includes at least one prefill request, or
     # 3. The number of sequences exceeds the configured threshold, or
     # 4. Batch invariance is enabled
-    use_3d = not (
+    has_segment_workspace = not (
         seq_threshold_3D is None
         or num_par_softmax_segments is None
         or softmax_segm_output is None
         or softmax_segm_max is None
         or softmax_segm_expsum is None
-        or max_seqlen_q > 1
         or num_seqs > seq_threshold_3D
         or is_batch_invariant
     )
+
+    use_3d = has_segment_workspace and max_seqlen_q <= 1
 
     # Large heads exhaust Pascal shared memory when the generic attention
     # stages complete FP32 tiles. Other architectures keep their native path.
     if (
         head_size in (256, 512)
         and current_platform.is_cuda()
-        and current_platform.get_device_capability(q.device.index or 0)
+        and (capability := current_platform.get_device_capability(q.device.index or 0))
         in ((6, 0), (6, 1))
         and q.dtype == torch.float16
         and use_causal
@@ -1079,6 +1092,14 @@ def unified_attention(
         and kv_quant_mode == KVQuantMode.NONE
         and not is_batch_invariant
     ):
+        if (
+            capability == (6, 0)
+            and 1 < max_seqlen_q <= 4
+            and sinks is None
+            and has_segment_workspace
+        ):
+            # Segment scratch is indexed by packed query token, not by sequence.
+            use_3d = q.shape[0] <= softmax_segm_output.shape[0]
         _pascal_splitd_attention(
             q,
             k,
@@ -1285,21 +1306,33 @@ def _pascal_splitd_attention(
     softmax_segm_max,
     softmax_segm_expsum,
 ):
-    """Paged FP16 attention for Pascal split-D prefill and single-token decode."""
+    """Paged FP16 attention for Pascal prefill, decode and MTP verification."""
     from vllm.v1.attention.ops.pascal_splitd_attention import (
         TILE_SIZE,
         kernel_pascal_decode_attention,
         kernel_splitd_attention,
     )
 
-    if max_seqlen_q == 1 and sinks is None and not use_mm_prefix and use_causal:
+    use_grouped_decode = max_seqlen_q == 1 or (1 < max_seqlen_q <= 4 and use_3d)
+    if use_grouped_decode and sinks is None and not use_mm_prefix and use_causal:
         # Tile so the (QP, TILE, HEAD) product is <= 16384 fp32 over 4 warps:
         # Gemma 4 sliding (QP 2, d 256) -> 16, global (QP 8, d 512) -> 4.
         warps = 4
         qp = triton.next_power_of_2(num_queries_per_kv)
         tile = max(1, min(16, 16384 // (qp * head_size_padded)))
         segs = num_par_softmax_segments if use_3d else 1
-        kernel_pascal_decode_attention[(num_seqs, k.shape[2], segs)](
+        if max_seqlen_q > 1 and head_size == 256 and num_queries_per_kv == 6:
+            # A smaller tile and warp count reduce register pressure for MTP.
+            warps, tile = 2, 4
+            # The FP32 workspace is contiguous. Reuse unused packed-query
+            # rows for more KV segments without growing the CUDA graph pool.
+            capacity = softmax_segm_output.shape[0] * num_par_softmax_segments
+            if 64 * q.shape[0] <= capacity:
+                segs = 64
+            elif 32 * q.shape[0] <= capacity:
+                segs = 32
+        decode_grid = (num_seqs * max_seqlen_q, k.shape[2], segs)
+        kernel_pascal_decode_attention[decode_grid](
             output_ptr=out,
             query_ptr=q,
             key_cache_ptr=k,
@@ -1312,6 +1345,7 @@ def _pascal_splitd_attention(
             num_query_heads=num_query_heads,
             num_queries_per_kv=num_queries_per_kv,
             QP=qp,
+            MAX_QUERY_LEN=max_seqlen_q,
             block_table_stride=block_table.stride(0),
             query_stride_0=q.stride(0),
             query_stride_1=q.stride(1),
@@ -1477,4 +1511,5 @@ def _reduce_pascal_segments(
         BLOCK_Q=BLOCK_Q,
         NUM_SEGMENTS_PER_SEQ=segs,
         USE_FP8=False,
+        GUARD_PADDING=True,
     )

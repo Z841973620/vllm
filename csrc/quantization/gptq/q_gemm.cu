@@ -5,6 +5,7 @@ https://github.com/qwopqwop200/GPTQ-for-LLaMa
 
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 
 #include "../../torch_utils.h"
 #include <torch/csrc/stable/ops.h>
@@ -1325,22 +1326,21 @@ void reconstruct_gptq(const uint32_t* b_q_weight, const uint32_t* b_gptq_qzeros,
                                            use_v2_format, out);
 }
 
+bool reconstruct_gptq_for_gemm(int size_m, int bit, bool use_exllama) {
+  if (use_exllama) {
+    return size_m > (bit == 8 ? MAX_Q_GEMM_ROWS_8BIT : MAX_Q_GEMM_ROWS);
+  }
+  // The alternative 2/3-bit kernels are slower than dequantization + GEMM.
+  return bit < 4 || size_m > MAX_ALT_GEMM_ROWS;
+}
+
 void gemm_half_q_half_cuda(cublasHandle_t cublas_handle, const half* a,
                            const uint32_t* b_q_weight,
                            const uint32_t* b_gptq_qzeros,
                            const half* b_gptq_scales, half* c, half* temp_dq,
                            int size_m, int size_n, int size_k, int groups,
                            bool use_exllama, bool use_v2_format, int bit) {
-  bool use_reconstruct;
-  if (use_exllama) {
-    use_reconstruct = ((bit == 8 && size_m > MAX_Q_GEMM_ROWS_8BIT) ||
-                       (bit != 8 && size_m > MAX_Q_GEMM_ROWS));
-  } else {
-    // The 2/3-bit kernels are somehow slower than dequant + gemm baseline, so
-    // we disabled them for now.
-    use_reconstruct = (bit < 4 || size_m > MAX_ALT_GEMM_ROWS);
-  }
-  if (use_reconstruct) {
+  if (reconstruct_gptq_for_gemm(size_m, bit, use_exllama)) {
     // Reconstruct FP16 matrix, then cuBLAS
     if (use_exllama) {
       reconstruct_exllama(b_q_weight, b_gptq_qzeros, b_gptq_scales, temp_dq,
@@ -1467,17 +1467,21 @@ torch::stable::Tensor gptq_gemm(torch::stable::Tensor a,
                   "groups");
   STD_TORCH_CHECK(a.size(1) % num_groups == 0, "Input size K = ", a.size(1),
                   " is not divisible by the number of groups = ", num_groups);
+
   auto c = torch::stable::new_zeros(a, {a.size(0), b_q_weight.size(1)});
-  auto temp_dq =
-      torch::stable::empty({b_q_weight.size(0) * 32 / bit, b_q_weight.size(1)},
-                           a.scalar_type(), std::nullopt, a.device());
+  std::optional<torch::stable::Tensor> temp_dq;
+  if (vllm::gptq::reconstruct_gptq_for_gemm(a.size(0), bit, use_exllama)) {
+    temp_dq.emplace(torch::stable::empty(
+        {b_q_weight.size(0) * 32 / bit, b_q_weight.size(1)}, a.scalar_type(),
+        std::nullopt, a.device()));
+  }
 
   vllm::gptq::gemm_half_q_half_cuda(
       get_current_cuda_blas_handle(), (const half*)a.data_ptr(),
       (const uint32_t*)b_q_weight.data_ptr(),
       (const uint32_t*)b_gptq_qzeros.data_ptr(),
       (const half*)b_gptq_scales.data_ptr(), (half*)c.data_ptr(),
-      (half*)temp_dq.data_ptr(),
+      temp_dq ? static_cast<half*>(temp_dq->data_ptr()) : nullptr,
       c.size(0),  // m
       c.size(1),  // n
       a.size(1),  // k

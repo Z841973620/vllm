@@ -637,6 +637,13 @@ def gptq_gemm(
     )
 
 
+if hasattr(torch.ops._C, "pascal_lm_head"):
+
+    @register_fake("_C::pascal_lm_head")
+    def _pascal_lm_head_fake(input: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        return input.new_empty((input.shape[0], weight.shape[0]))
+
+
 if hasattr(torch.ops._C, "gptq_gemm"):
 
     @register_fake("_C::gptq_gemm")

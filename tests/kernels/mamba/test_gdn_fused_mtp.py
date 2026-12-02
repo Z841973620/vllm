@@ -104,6 +104,7 @@ def _build_layer(
     layer = types.SimpleNamespace(
         prefix=PREFIX,
         enable_packed_recurrent_decode=False,
+        use_gp100_packed_spec_update=False,
         disable_tp_for_ba_proj=False,
         tp_size=1,
         num_k_heads=H,
