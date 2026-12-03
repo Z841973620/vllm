@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -673,9 +675,9 @@ def test_pascal_mtp_padded_graph_replay() -> None:
 @pytest.mark.skipif(
     not current_platform.is_cuda()
     or current_platform.get_device_capability() != (6, 0),
-    reason="requires SM60 single-request segmented attention",
+    reason="requires SM60 single-request paged attention",
 )
-@pytest.mark.parametrize("query_cap,offset", [(1, 0), (4, 0), (4, 1)])
+@pytest.mark.parametrize("query_cap,offset", [(1, 0), (4, 0), (4, 1), (1025, 1)])
 def test_pascal_single_request_graph_ignores_padded_kv(
     query_cap: int, offset: int
 ) -> None:
@@ -716,17 +718,56 @@ def test_pascal_single_request_graph_ignores_padded_kv(
             softmax_segm_max=torch.empty(scratch),
             softmax_segm_expsum=torch.empty(scratch),
         )
-        unified_attention(**kwargs)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            if query_cap > 4:
+                op = torch.ops._C.pascal_prefill_attention
+                with patch.object(
+                    torch.ops._C, "pascal_prefill_attention", wraps=op
+                ) as traced:
+                    unified_attention(**kwargs)
+                    traced.assert_called()
+                    traced.reset_mock()
+                    # The metadata may overestimate KV length or reserve extra
+                    # table rows. Both are usable by the paged Triton fallback.
+                    starts[1] = 7
+                    lengths.fill_(801)
+                    ref = ref_paged_attn(
+                        q[:7].float(),
+                        k.float(),
+                        v.float(),
+                        [7],
+                        [801],
+                        table,
+                        dim**-0.5,
+                    )
+                    for overrides in (
+                        {"max_seqlen_k": 2401},
+                        {"block_table": table.expand(2, -1)},
+                    ):
+                        out.fill_(17)
+                        unified_attention(**(kwargs | overrides))
+                        torch.testing.assert_close(
+                            out[:7].float(), ref, atol=2e-4, rtol=0.01
+                        )
+                        assert (out[7:] == 17).all().item()
+                    traced.assert_not_called()
+                    starts[1] = query_cap
+                    lengths.fill_(1)
+            else:
+                unified_attention(**kwargs)
+        torch.cuda.current_stream().wait_stream(stream)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with torch.cuda.graph(graph, stream=stream):
             unified_attention(**kwargs)
         original = cache.clone()
-        for count, length in (
-            (0, 0),
-            (query_cap, 1),
-            (1, 800),
-            (min(query_cap, 3), 801),
-        ):
+        replays = [(0, 0), (query_cap, 1), (1, 800), (min(query_cap, 3), 801)]
+        if query_cap > 4:
+            # Cross the 1024-token query and KV tiles in the same capture.
+            replays.extend([(query_cap, 1601), (257, 803)])
+        for count, length in replays:
+            table.copy_(table.roll(1, dims=1))
             cache.copy_(original)
             if length % page:
                 cache[table[0, length // page].long(), length % page :].fill_(
@@ -749,6 +790,35 @@ def test_pascal_single_request_graph_ignores_padded_kv(
                     out[:count].float(), reference, atol=2e-4, rtol=0.01
                 )
             assert (out[count:] == 17).all().item()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or current_platform.get_device_capability() != (6, 0),
+    reason="requires the SM60 prefill operator",
+)
+def test_pascal_prefill_operator_metadata() -> None:
+    """The mutating operator traces as void and rejects malformed page metadata."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    op = torch.ops._C.pascal_prefill_attention
+    with torch.device("cuda"):
+        q = torch.empty(9, 6, 256, dtype=torch.float16)
+        k, v = torch.empty(2, 800, 1, 512, dtype=torch.float16).split(256, dim=-1)
+        out = torch.empty_like(q)
+        table = torch.tensor([[1, 0]], dtype=torch.int32)
+        starts = torch.tensor([0, 9], dtype=torch.int32)
+        lengths = torch.tensor([801], dtype=torch.int32)
+        tensors = (out, q, k, v, table, starts, lengths)
+        with FakeTensorMode() as mode:
+            assert op(*(mode.from_tensor(t) for t in tensors), 801, 0.0625) is None
+        with pytest.raises(RuntimeError, match="invalid single-request paged metadata"):
+            op(out, q, k, v, table, starts, lengths.long(), 801, 0.0625)
+        with pytest.raises(RuntimeError, match="invalid single-request paged metadata"):
+            op(out, q, k, v, table, starts[:1], lengths, 801, 0.0625)
+
+        with pytest.raises(RuntimeError, match="invalid single-request paged metadata"):
+            op(out, q, k, v, table[:, :1], starts, lengths, 801, 0.0625)
 
 
 @pytest.mark.parametrize(

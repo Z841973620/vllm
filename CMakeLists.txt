@@ -610,7 +610,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     if(CUDA_ARCHS MATCHES "(^|;)6[.]0([+]PTX)?($|;)")
       set(PASCAL_EXT_SRC
         "csrc/pascal_fp16_gemm.cu"
-        "csrc/pascal_mtp_attention.cu")
+        "csrc/pascal_mtp_attention.cu"
+        "csrc/pascal_prefill_attention.cu")
       list(APPEND VLLM_STABLE_EXT_SRC "${PASCAL_EXT_SRC}")
       set_gencode_flags_for_srcs(SRCS "${PASCAL_EXT_SRC}" CUDA_ARCHS "6.0")
     endif()

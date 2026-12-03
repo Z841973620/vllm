@@ -455,3 +455,137 @@ PP 使用每次独立缓存盐，全部缓存命中为零。decode 重放相同�
 独立审计：`/data/build/pascal-opt-results/opt2-independent-benchmark-audit-final.json`。
 修复前的三轮和 trace 另存，未纳入本表。最终服务仍运行；完整 262K 请求、
 SM61、35B MoE 与多并发性能仍未验收。
+
+## opt3 长 prefill 注意力
+
+### opt2 的无缓存基线
+
+Qwen3.8-27B、TP4、单请求，分别输入 4,096 和 32,768 个全新 token，
+输出上限为一个 token。下表先在每个 rank 上计算，再取四卡中位数。
+占比的分母是该 rank 的 CUDA kernel 耗时之和。四个 rank 并行执行。
+
+| opt2 prefill 指标 | 4K | 32K |
+| --- | ---: | ---: |
+| 分页 prefill attention 耗时 | 0.670 s | 38.506 s |
+| 分页 prefill attention 占比 | 13.42% | 54.38% |
+| GPTQ GEMM 占比 | 55.83% | 29.66% |
+| GPTQ 权重重构占比 | 1.85% | 0.33% |
+| GDN 卷积与状态更新占比 | 19.52% | 10.90% |
+
+32K 时，分页 attention 占了一半以上的 kernel 时间。4K 时，GPTQ GEMM
+占比最大，因此同一项 attention 优化对两档上下文的整模影响会不同。
+汇总见 `/data/build/pascal-prefill-results/opt2-prefill-profile-summary.json`。
+
+正式对照保留了 opt2 各 TP rank 独立选择的 GDN 调优配置。首次 opt3 预热共享了 rank 0
+的 Triton 缓存，而四个 rank 的六项调优结果中有五项在部分卡上选择了不同的 warp 数
+或流水级数。此次预热记录已归档至 `discarded-shared-cache-warmup/`，正式统计排除该轮。
+停止所有 worker 后，按 rank 将 opt2 缓存复制到 opt3 默认 AOT 缓存的对应目录，
+移除启动脚本的 `TRITON_CACHE_DIR` 覆盖后重启。每个 rank 的六个
+`.autotune.json` 均与来源文件逐字节相同，24 对文件的路径和 SHA256 记录在
+`/data/build/pascal-prefill-results/opt3-per-rank-cache-copy.json`。
+
+### 原生 FP32 计算与分派
+
+`_C.pascal_prefill_attention` 把查询和分页 KV 读入 FP32 临时区，按最多
+1,024 个 query token 和 1,024 个 key token 分块。每块用 cuBLAS SGEMM 计算
+QK 和 PV。在线 softmax 按行维护最大值、分母和输出累加值，遇到新的行最大值时
+先缩放旧分母与旧累加值。最后一个 KV 块才归一化并写回 FP16。
+算子的显式 FP32 临时区最多为每次调用 68.07 MiB，随两维 tile 大小分配。
+
+原生分派要求 SM60、二维 causal prefill、batch 中一个序列、6 个 query head、
+1 个 KV head、head 维度 256、FP16 Q/K/V/输出，以及每页 800 个 token。
+调度器给出的 query 长度上界须在 128–8,192，KV 长度上界至多 32,768。
+代码还检查 head 内步幅、页表宽度和 int32 元数据，并沿用外层针对滑窗、sinks、
+logit softcap、跨模态前缀、量化 KV、batch-invariant 等设置的分派约束。
+
+这里的单序列指**本次调度批内的序列数**。一个批内包含多条序列时，继续使用之前的注意力实现。
+即使客户端并发为 2 或 4，调度器仍可能把某个长 prefill chunk 单独成批。
+因此实际走哪条路径取决于当步的批组成。32,768 是新算子的分派上限，
+更长上下文和使用 262,144 上界的图捕获继续走原有路径。
+
+CUDA Graph 重放时，内核从设备读取实际长度、query 起止位置及页表。
+单条序列内第 `j` 个 query 可访问的最后一个 key 为 `实际 KV 长度 − 实际 query 长度 + j`
+（从零计数）。读到有效长度以外的 KV 页槽时填零，输出只写有效 query 行。
+cuBLAS 使用当前流，调用期间切换至主机标量指针模式，离开后恢复调用者原有模式。
+
+### 候选对比与验证
+
+在 P100 的单层算子对比中，`Q=896/KV=4096` 的原 split-D 与 FP32 cuBLAS 原型分别为
+16.46 和 3.53 ms，`Q=7200/KV=31200` 分别为 834.33 和 188.13 ms。
+另一次独立测量中，将 Q 驻留在寄存器的 FP32 Triton 候选在后一形状为 691.44 ms。
+全 half2 候选为 331.33 ms，其相对 FP32 参考的 L2 误差升至 0.00458。
+同形状的生产 CUDA 算子为 188.70 ms，采样行相对 L2 误差为 0.000206。
+这些时间使用 CUDA event 在单个 TP rank 上测得。原始记录见
+`/data/build/pascal-prefill-native/production_shapes.jsonl`、
+`/data/build/pascal-prefill-native/actual_final.jsonl` 和
+`/data/build/pascal-prefill-triton/ends.log`。
+
+安装包通过 22 项 Pascal 注意力回归。覆盖场景包括修改有效长度与页表后的图重放、
+尾页 NaN、跨越 1,024 边界的 query/KV、保持输出填充区，以及 FakeTensor 的原地写入契约。
+非默认流上另行验证了 cuBLAS 设备标量指针模式的恢复及输出值。
+日志位于 `/data/build/pascal-prefill-results/opt3-installed-attention-pytest.log`
+和 `/data/build/pascal-prefill-results/opt3-installed-pointer-mode.log`。
+
+从仓库根目录运行以下微基准。它使用 opt2 服务 trace 中实际出现的七个
+`(query 长度, KV 长度)` 组合。4K 为 `(3200, 3200)`、`(896, 4096)`，
+32K 为 `(8000, 8000)`、`(8000, 16000)`、`(8000, 24000)`、
+`(7200, 31200)`、`(1568, 32768)`。每个 chunk 在每个 rank 上有 17 次分页注意力调用。
+脚本直接比较原 split-D 和原生算子，独立重排 KV 页并分批计算所有 query 的 FP32 参考，
+逐项输出 CUDA event 时间、CUDA Graph 重放时间、额外峰值分配和数值误差。
+
+```bash
+uv run --no-project .venv/bin/python benchmarks/kernels/benchmark_pascal_prefill_attention.py \
+    --contexts 4096 32768 --repeats 5 --reference-query-chunk 32
+```
+
+### opt3 服务验收
+
+以下六档均使用同一版本的 Qwen3.8-27B INT4-GPTQ、4×P100 TP4、MTP3 和 FP16 KV。
+每档正式运行三轮，表内为中位数（最小值–最大值）。PP、TG 的单位为 token/s。
+PP 使用独立缓存盐值，按所有未缓存输入 token 数除以首个请求发起到最后一个首 token
+到达的时间计算。TG 在重放相同前缀后各生成 256 个 token，只计所有序列同时解码的窗口。
+每序列 TG 为该窗口总吞吐除以并发数。MTP 接受率取解码请求期间接受与草拟 token 的计数差额之比。
+
+| 输入 | 并发 | PP 总吞吐 | TG 总吞吐 | 每序列 TG | MTP 接受率（%） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4K | 1 | 902.08（868.11–905.41） | 86.48（85.85–86.50） | 86.48（85.85–86.50） | 51.0（51.0–51.0） |
+| 4K | 2 | 902.98（902.35–903.95） | 120.19（119.96–120.29） | 60.10（59.98–60.14） | 51.4（51.0–51.4） |
+| 4K | 4 | 892.83（892.36–892.93） | 166.40（166.37–166.72） | 41.60（41.59–41.68） | 50.8（50.7–51.2） |
+| 32K | 1 | 787.99（787.59–788.63） | 65.65（65.45–65.85） | 65.65（65.45–65.85） | 43.8（43.8–43.8） |
+| 32K | 2 | 670.70（670.56–670.91） | 73.18（72.64–77.17） | 36.59（36.32–38.58） | 49.6（49.3–54.0） |
+| 32K | 4 | 678.19（678.07–678.28） | 93.47（92.95–96.03） | 23.37（23.24–24.01） | 52.0（51.8–54.5） |
+
+与 opt2 最终包的单并发中位数相比，4K prefill 从 823.90 升至 902.08（+9.49%），
+32K 从 462.46 升至 787.99（+70.39%）。4K 解码从 85.27 升至 86.48（+1.42%），
+两版生成文本相同，MTP 接受率均为 50.98%。32K 解码从 69.48 降至 65.65（−5.51%）。
+该档两版的生成文本不同，MTP 接受率从 53.54% 降至 43.84%，少了 9.69 个百分点。
+opt3 沿用 opt2 的解码内核，实际解码吞吐仍随生成轨迹与草稿接受情况变化。
+
+独立无缓存 C1 服务 profile 按 rank 汇总后取四卡中位。4K 每个 rank 调用原生 prefill
+算子 34 次，32K 为 85 次；两份单并发请求均未调用原 split-D prefill 核。
+
+| 每个请求的 GPU 指标 | 4K opt2 → opt3 | 32K opt2 → opt3 |
+| --- | ---: | ---: |
+| 分页 prefill attention，含原生算子内部 SGEMM | 669.70 → 167.70 ms（3.99 倍） | 38,506.05 → 8,772.95 ms（4.39 倍） |
+| 首个至末个 GPU kernel 的时间跨度 | 5.054 → 4.558 s | 71.098 → 41.625 s |
+
+在各 rank 独立恢复 opt2 缓存的条件下，32K 的 GDN 卷积与状态内核合计
+7.7151 → 7.7185 s（+0.04%），GPTQ GEMM 为 21.0112 → 21.0081 s（−0.01%）。
+profile 来自单独的仪器化请求，表内 HTTP 吞吐来自正式三轮。C2/C4 的吞吐覆盖服务调度，
+本次服务 profile 只核实了 C1 的内核分派。
+
+安装包还用上述仓库微基准复跑全部七个 chunk，每个算子每档计时三次，所有 query 均通过分块
+FP32 参考校验。例如 `Q=7200/KV=31200` 时，原 split-D 与原生算子的 eager CUDA event
+中位数为 835.67 和 190.56 ms，图重放为 835.10 和 186.35 ms。
+该档原生输出的相对 L2 误差为 0.0002072。
+
+同一 90-token 数学题在温度 0.6 和 1.0 下均得到 `a=ln2`。
+两次分别生成 998 和 839 个 token，解码为 100.31 和 99.78 token/s。
+温度 0.6 下 opt2 曾生成 838 个 token，两次输出长度不同。
+
+正式原始记录与汇总位于 `/data/build/bench-sm60-context/20261203T075706Z-raw.jsonl` 和
+`/data/build/bench-sm60-context/20261203T075706Z-summary.json`。
+独立审计、profile 分类和仓库微基准记录分别位于
+`/data/build/pascal-prefill-results/opt3-matrix-audit.json`、
+`/data/build/pascal-prefill-results/opt3-prefill-profile-summary.json` 和
+`/data/build/pascal-prefill-results/opt3-repository-benchmark.log`。

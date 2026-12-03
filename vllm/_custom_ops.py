@@ -653,6 +653,23 @@ if hasattr(torch.ops._C, "pascal_lm_head"):
         return input.new_empty((input.shape[0], weight.shape[0]))
 
 
+if hasattr(torch.ops._C, "pascal_prefill_attention"):
+
+    @register_fake("_C::pascal_prefill_attention")
+    def _pascal_prefill_attention_fake(
+        out: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        table: torch.Tensor,
+        starts: torch.Tensor,
+        lengths: torch.Tensor,
+        max_kv: int,
+        scale: float,
+    ) -> None:
+        return None
+
+
 if hasattr(torch.ops._C, "gptq_gemm"):
 
     @register_fake("_C::gptq_gemm")

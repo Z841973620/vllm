@@ -1100,6 +1100,48 @@ def unified_attention(
         ):
             # Segment scratch is indexed by packed query token, not by sequence.
             use_3d = q.shape[0] <= softmax_segm_output.shape[0]
+        # Bound the new prefill path to validated single-request shapes.
+        # Capture metadata can use the full model length as an upper bound.
+        if (
+            capability == (6, 0)
+            and num_seqs == 1
+            and num_query_heads == 6
+            and k.shape[2] == v.shape[2] == 1
+            and head_size == 256
+            and 128 <= max_seqlen_q <= 8192
+            and 4 < q.shape[0] <= 8192
+            and out.shape == q.shape
+            and 0 < max_seqlen_k <= 32768
+            and not use_3d
+            and sinks is None
+            and softcap == 0
+            and window_size == (-1, -1)
+            and k.dtype == v.dtype == out.dtype == torch.float16
+            and k.shape[1] == v.shape[1] == 800
+            and q.stride(-1) == k.stride(-1) == v.stride(-1) == out.stride(-1) == 1
+            and block_table.dtype
+            == seqused_k.dtype
+            == cu_seqlens_q.dtype
+            == torch.int32
+            and block_table.shape[0] == 1
+            and block_table.shape[1] * k.shape[1] >= max_seqlen_k
+            and block_table.stride(1) == 1
+            and cu_seqlens_q.numel() == 2
+            and cu_seqlens_q.is_contiguous()
+            and hasattr(torch.ops._C, "pascal_prefill_attention")
+        ):
+            torch.ops._C.pascal_prefill_attention(
+                out,
+                q,
+                k,
+                v,
+                block_table,
+                cu_seqlens_q,
+                seqused_k,
+                max_seqlen_k,
+                softmax_scale,
+            )
+            return
         _pascal_splitd_attention(
             q,
             k,
