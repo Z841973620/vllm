@@ -637,6 +637,20 @@ def gptq_gemm(
     )
 
 
+if hasattr(torch.ops._C, "pascal_mtp_moe"):
+
+    @register_fake("_C::pascal_mtp_moe")
+    def _pascal_mtp_moe_fake(
+        output: torch.Tensor,
+        input: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        routing: torch.Tensor,
+        ids: torch.Tensor,
+    ) -> None:
+        return None
+
+
 if hasattr(torch.ops._C, "pascal_fp16_projection"):
 
     @register_fake("_C::pascal_fp16_projection")

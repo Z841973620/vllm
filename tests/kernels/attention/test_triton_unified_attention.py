@@ -605,11 +605,12 @@ def test_pascal_causal_mtp_segments(
     or current_platform.get_device_capability() != (6, 0),
     reason="requires the SM60 MTP attention backend",
 )
-def test_pascal_mtp_padded_graph_replay() -> None:
-    """A captured graph can replay different packed requests and 800-token pages."""
+@pytest.mark.parametrize("heads,page", [(6, 800), (4, 544)])
+def test_pascal_mtp_padded_graph_replay(heads: int, page: int) -> None:
+    """Replay packed requests across non-power-of-two cache pages."""
     device = torch.device(DEVICE_TYPE)
     set_random_seed(42)
-    heads, dim, block, segments = 6, 256, 800, 16
+    dim, block, segments = 256, page, 16
     q = torch.randn(8, heads, dim, device=device, dtype=torch.float16)
     cache = torch.randn(12, 1, block, 2 * dim, device=device, dtype=torch.float16)
     k, v = cache.transpose(1, 2).split(dim, dim=-1)
@@ -626,7 +627,7 @@ def test_pascal_mtp_padded_graph_replay() -> None:
         cu_seqlens_q=offsets,
         max_seqlen_q=4,
         seqused_k=lengths,
-        max_seqlen_k=1601,
+        max_seqlen_k=2 * page + 1,
         softmax_scale=dim**-0.5,
         causal=True,
         window_size=(-1, -1),
@@ -653,7 +654,7 @@ def test_pascal_mtp_padded_graph_replay() -> None:
     assert torch.count_nonzero(out[[0, 1, 2, 4]]).item() == 0
     assert (out[6:] == 17).all().item()
 
-    query_lens, kv_lens = [2, 0, 3, 0], [1601, 0, 802, 0]
+    query_lens, kv_lens = [2, 0, 3, 0], [2 * page + 1, 0, page + 2, 0]
     offsets.copy_(torch.tensor([0, 2, 2, 5, 5], device=device))
     lengths.copy_(torch.tensor(kv_lens, device=device))
     out.fill_(17)
@@ -679,13 +680,14 @@ def test_pascal_mtp_padded_graph_replay() -> None:
     reason="requires SM60 single-request paged attention",
 )
 @pytest.mark.parametrize("query_cap,offset", [(1, 0), (4, 0), (4, 1), (1025, 1)])
+@pytest.mark.parametrize("heads,page", [(6, 800), (4, 544)])
 def test_pascal_single_request_graph_ignores_padded_kv(
-    query_cap: int, offset: int
+    query_cap: int, offset: int, heads: int, page: int
 ) -> None:
     """Replay ragged query counts and page tails with aligned and unaligned vectors."""
     with torch.device("cuda"):
         set_random_seed(192)
-        heads, dim, page = 6, 256, 800
+        dim = 256
         q = torch.randn(query_cap + 1, heads, dim + offset, dtype=torch.float16)[
             ..., offset:
         ]
@@ -704,7 +706,7 @@ def test_pascal_single_request_graph_ignores_padded_kv(
             cu_seqlens_q=starts,
             max_seqlen_q=query_cap,
             seqused_k=lengths,
-            max_seqlen_k=1601,
+            max_seqlen_k=2 * page + 1,
             softmax_scale=dim**-0.5,
             causal=True,
             window_size=(-1, -1),
@@ -733,18 +735,18 @@ def test_pascal_single_request_graph_ignores_padded_kv(
                     # The metadata may overestimate KV length or reserve extra
                     # table rows. Both are usable by the paged Triton fallback.
                     starts[1] = 7
-                    lengths.fill_(801)
+                    lengths.fill_(page + 1)
                     ref = ref_paged_attn(
                         q[:7].float(),
                         k.float(),
                         v.float(),
                         [7],
-                        [801],
+                        [page + 1],
                         table,
                         dim**-0.5,
                     )
                     for overrides in (
-                        {"max_seqlen_k": 2401},
+                        {"max_seqlen_k": 3 * page + 1},
                         {"block_table": table.expand(2, -1)},
                     ):
                         out.fill_(17)
@@ -756,6 +758,13 @@ def test_pascal_single_request_graph_ignores_padded_kv(
                     traced.assert_not_called()
                     starts[1] = query_cap
                     lengths.fill_(1)
+            elif query_cap == 4:
+                op = torch.ops._C.pascal_mtp_attention
+                with patch.object(
+                    torch.ops._C, "pascal_mtp_attention", wraps=op
+                ) as traced:
+                    unified_attention(**kwargs)
+                    traced.assert_called()
             else:
                 unified_attention(**kwargs)
         torch.cuda.current_stream().wait_stream(stream)
@@ -763,10 +772,10 @@ def test_pascal_single_request_graph_ignores_padded_kv(
         with torch.cuda.graph(graph, stream=stream):
             unified_attention(**kwargs)
         original = cache.clone()
-        replays = [(0, 0), (query_cap, 1), (1, 800), (min(query_cap, 3), 801)]
+        replays = [(0, 0), (query_cap, 1), (1, page), (min(query_cap, 3), page + 1)]
         if query_cap > 4:
             # Cross the 1024-token query and KV tiles in the same capture.
-            replays.extend([(query_cap, 1601), (257, 803)])
+            replays.extend([(query_cap, 2 * page + 1), (257, page + 3)])
         for count, length in replays:
             table.copy_(table.roll(1, dims=1))
             cache.copy_(original)
@@ -799,16 +808,17 @@ def test_pascal_single_request_graph_ignores_padded_kv(
     reason="requires SM60 batched prefill",
 )
 @pytest.mark.parametrize("batch", [2, 4])
-def test_pascal_batched_prefill_graph_replay(batch: int) -> None:
+@pytest.mark.parametrize("heads,page", [(6, 800), (4, 544)])
+def test_pascal_batched_prefill_graph_replay(batch: int, heads: int, page: int) -> None:
     """Packed requests retain separate KV pages when their lengths change on replay."""
     with torch.device("cuda"):
         set_random_seed(63)
-        page, dim = 800, 256
+        dim = 256
         queries = [1025, 255, 5, 7][:batch]
-        kv = [1602, 2401, 149, 2311][:batch]
+        kv = [2 * page + 2, 3 * page + 1, 149, 3 * page - 89][:batch]
         capacity = sum(queries)
-        q = torch.randn(capacity, 6, dim + 1, dtype=torch.float16)[..., 1:]
-        out_storage = torch.full((capacity, 6, dim + 2), 17, dtype=torch.float16)
+        q = torch.randn(capacity, heads, dim + 1, dtype=torch.float16)[..., 1:]
+        out_storage = torch.full((capacity, heads, dim + 2), 17, dtype=torch.float16)
         out = out_storage[..., 1:-1]
         # Row stride 5 for four logical pages; K and V share interleaved storage.
         table = torch.empty(batch, 5, dtype=torch.int32)[:, 1:]
@@ -828,7 +838,7 @@ def test_pascal_batched_prefill_graph_replay(batch: int) -> None:
             cu_seqlens_q=starts,
             max_seqlen_q=1025,
             seqused_k=lengths,
-            max_seqlen_k=2401,
+            max_seqlen_k=3 * page + 1,
             softmax_scale=dim**-0.5,
             causal=True,
             window_size=(-1, -1),
@@ -860,8 +870,8 @@ def test_pascal_batched_prefill_graph_replay(batch: int) -> None:
 
         for qs, lens in (
             (queries, kv),
-            ([1, 129, 5, 0][:batch], [1602, 2401, 19, 0][:batch]),
-            ([0, 255, 1, 7][:batch], [0, 801, 149, 1601][:batch]),
+            ([1, 129, 5, 0][:batch], [2 * page + 2, 3 * page + 1, 19, 0][:batch]),
+            ([0, 255, 1, 7][:batch], [0, page + 1, 149, 2 * page + 1][:batch]),
         ):
             table.copy_(table.roll(1, dims=1))
             cache.copy_(original)
@@ -888,7 +898,7 @@ def test_pascal_batched_prefill_graph_replay(batch: int) -> None:
         ):
             op(*inputs, queries[:-1], kv, dim**-0.5)
         with pytest.raises(RuntimeError, match="invalid Pascal prefill paged metadata"):
-            op(*inputs, queries, [3201] * batch, dim**-0.5)
+            op(*inputs, queries, [4 * page + 1] * batch, dim**-0.5)
 
 
 @pytest.mark.skipif(
@@ -896,22 +906,23 @@ def test_pascal_batched_prefill_graph_replay(batch: int) -> None:
     or current_platform.get_device_capability() != (6, 0),
     reason="requires the SM60 prefill operator",
 )
-def test_pascal_prefill_operator_metadata() -> None:
+@pytest.mark.parametrize("heads,page", [(6, 800), (4, 544)])
+def test_pascal_prefill_operator_metadata(heads: int, page: int) -> None:
     """The mutating operator traces as void and rejects malformed page metadata."""
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     op = torch.ops._C.pascal_prefill_attention
     with torch.device("cuda"):
-        q = torch.empty(9, 6, 256, dtype=torch.float16)
-        k, v = torch.empty(2, 800, 1, 512, dtype=torch.float16).split(256, dim=-1)
+        q = torch.empty(9, heads, 256, dtype=torch.float16)
+        k, v = torch.empty(2, page, 1, 512, dtype=torch.float16).split(256, dim=-1)
         out = torch.empty_like(q)
         table = torch.tensor([[1, 0]], dtype=torch.int32)
         starts = torch.tensor([0, 9], dtype=torch.int32)
-        lengths = torch.tensor([801], dtype=torch.int32)
+        lengths = torch.tensor([page + 1], dtype=torch.int32)
         tensors = (out, q, k, v, table, starts, lengths)
         with FakeTensorMode() as mode:
             fake = [mode.from_tensor(t) for t in tensors]
-            assert op(*fake, 801, 0.0625) is None
+            assert op(*fake, page + 1, 0.0625) is None
             assert (
                 torch.ops._C.pascal_prefill_attention_multi(
                     *fake[:4],
@@ -919,18 +930,63 @@ def test_pascal_prefill_operator_metadata() -> None:
                     fake[5].new_empty(3),
                     fake[6].new_empty(2),
                     [5, 4],
-                    [801, 799],
+                    [page + 1, page - 1],
                     0.0625,
                 )
                 is None
             )
         with pytest.raises(RuntimeError, match="invalid Pascal prefill paged metadata"):
-            op(out, q, k, v, table, starts, lengths.long(), 801, 0.0625)
+            op(out, q, k, v, table, starts, lengths.long(), page + 1, 0.0625)
         with pytest.raises(RuntimeError, match="invalid Pascal prefill paged metadata"):
-            op(out, q, k, v, table, starts[:1], lengths, 801, 0.0625)
+            op(out, q, k, v, table, starts[:1], lengths, page + 1, 0.0625)
 
         with pytest.raises(RuntimeError, match="invalid Pascal prefill paged metadata"):
-            op(out, q, k, v, table[:, :1], starts, lengths, 801, 0.0625)
+            op(out, q, k, v, table[:, :1], starts, lengths, page + 1, 0.0625)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or current_platform.get_device_capability() != (6, 0),
+    reason="requires SM60 prefill routing",
+)
+@pytest.mark.parametrize("heads,page", [(4, 800), (6, 544)])
+def test_pascal_prefill_unvalidated_head_page_pair_falls_back(
+    heads: int, page: int
+) -> None:
+    """Unvalidated head/page pairs retain the Triton prefill fallback."""
+    with torch.device("cuda"):
+        set_random_seed(381)
+        q = torch.randn(129, heads, 256, dtype=torch.float16)
+        k, v = torch.randn(2, page, 1, 512, dtype=torch.float16).split(256, dim=-1)
+        table = torch.tensor([[1], [0]], dtype=torch.int32)
+        starts = torch.tensor([0, 128, 129], dtype=torch.int32)
+        lengths = torch.tensor([133, 7], dtype=torch.int32)
+        out = torch.empty_like(q)
+        with patch.object(torch.ops._C, "pascal_prefill_attention_multi") as native:
+            unified_attention(
+                q=q,
+                k=k,
+                v=v,
+                out=out,
+                cu_seqlens_q=starts,
+                max_seqlen_q=128,
+                seqused_k=lengths,
+                max_seqlen_k=133,
+                softmax_scale=256**-0.5,
+                causal=True,
+                window_size=(-1, -1),
+                block_table=table,
+                softcap=0,
+                q_descale=None,
+                k_descale=None,
+                v_descale=None,
+                pascal_prefill_metadata=((128, 1), (133, 7)),
+            )
+            native.assert_not_called()
+        ref = ref_paged_attn(
+            q.float(), k.float(), v.float(), [128, 1], [133, 7], table, 256**-0.5
+        )
+        torch.testing.assert_close(out.float(), ref, atol=8e-4, rtol=0.003)
 
 
 @pytest.mark.parametrize(

@@ -12,14 +12,11 @@ namespace {
 using torch::headeronly::ScalarType;
 using torch::stable::Tensor;
 
-constexpr int kHeads = 6;
 constexpr int kDim = 256;
-constexpr int kPage = 800;
 constexpr int kTile = 16;
 constexpr int kSegments = 128;
 constexpr int kWarps = 2;
 constexpr int kQueries = 4;
-static_assert(kPage % kTile == 0);
 
 struct alignas(16) HalfVector {
   half2 pairs[4];
@@ -49,11 +46,12 @@ struct AttentionParams {
   float scale;
 };
 
-// Each warp owns one query and reuses every loaded K/V vector across its six
+// Each warp owns one query and reuses every loaded K/V vector across its query
 // heads. Writes unnormalized FP32 softmax numerators and statistics for
 // reduce_segments.
-template <bool Aligned>
+template <int kHeads, int kPage, bool Aligned>
 __global__ void pascal_mtp_attention_segments(AttentionParams p) {
+  static_assert(kPage % kTile == 0);
   const int lane = threadIdx.x % 32;
   const int warp = threadIdx.x / 32;
   const int segment = blockIdx.x;
@@ -156,6 +154,22 @@ __global__ void pascal_mtp_attention_segments(AttentionParams p) {
   }
 }
 
+template <int kHeads, int kPage>
+void launch_attention(const AttentionParams& p, cudaStream_t stream) {
+  const dim3 grid(kSegments, kQueries / kWarps);
+  const uintptr_t addresses = reinterpret_cast<uintptr_t>(p.q) |
+                              reinterpret_cast<uintptr_t>(p.k) |
+                              reinterpret_cast<uintptr_t>(p.v);
+  if ((addresses % 16) == 0 &&
+      ((p.token_stride | p.head_stride | p.page_stride | p.slot_stride) % 8) ==
+          0)
+    pascal_mtp_attention_segments<kHeads, kPage, true>
+        <<<grid, kWarps * 32, 0, stream>>>(p);
+  else
+    pascal_mtp_attention_segments<kHeads, kPage, false>
+        <<<grid, kWarps * 32, 0, stream>>>(p);
+}
+
 void pascal_mtp_attention(Tensor q, Tensor k, Tensor v, Tensor table,
                           Tensor length, Tensor starts, double scale,
                           Tensor partial, Tensor maximum, Tensor denominator) {
@@ -168,13 +182,16 @@ void pascal_mtp_attention(Tensor q, Tensor k, Tensor v, Tensor table,
   STD_TORCH_CHECK(q.scalar_type() == ScalarType::Half &&
                       k.scalar_type() == ScalarType::Half &&
                       v.scalar_type() == ScalarType::Half && q.dim() == 3 &&
-                      q.size(1) == kHeads && q.size(2) == kDim &&
+                      (q.size(1) == 4 || q.size(1) == 6) && q.size(2) == kDim &&
                       q.stride(2) == 1 && k.dim() == 4 && v.dim() == 4 &&
-                      k.size(0) == v.size(0) && k.size(1) == kPage &&
-                      v.size(1) == kPage && k.size(2) == 1 && v.size(2) == 1 &&
-                      k.size(3) == kDim && v.size(3) == kDim &&
-                      k.stride(3) == 1 && v.stride(3) == 1 &&
-                      k.stride(0) == v.stride(0) && k.stride(1) == v.stride(1),
+                      k.size(0) == v.size(0) &&
+                      ((q.size(1) == 4 && k.size(1) == 544) ||
+                       (q.size(1) == 6 && k.size(1) == 800)) &&
+                      v.size(1) == k.size(1) && k.size(2) == 1 &&
+                      v.size(2) == 1 && k.size(3) == kDim &&
+                      v.size(3) == kDim && k.stride(3) == 1 &&
+                      v.stride(3) == 1 && k.stride(0) == v.stride(0) &&
+                      k.stride(1) == v.stride(1),
                   "unexpected FP16 Q or paged KV layout");
   STD_TORCH_CHECK(table.scalar_type() == ScalarType::Int && table.dim() == 2 &&
                       table.size(0) == 1 && table.stride(1) == 1 &&
@@ -183,7 +200,7 @@ void pascal_mtp_attention(Tensor q, Tensor k, Tensor v, Tensor table,
                       starts.scalar_type() == ScalarType::Int &&
                       starts.numel() == 2 && starts.is_contiguous(),
                   "invalid single-request metadata");
-  const int64_t stats = q.size(0) * kHeads * kSegments;
+  const int64_t stats = q.size(0) * q.size(1) * kSegments;
   STD_TORCH_CHECK(partial.scalar_type() == ScalarType::Float &&
                       maximum.scalar_type() == ScalarType::Float &&
                       denominator.scalar_type() == ScalarType::Float &&
@@ -210,17 +227,11 @@ void pascal_mtp_attention(Tensor q, Tensor k, Tensor v, Tensor table,
                     k.stride(0),
                     k.stride(1),
                     static_cast<float>(scale)};
-  const dim3 grid(kSegments, kQueries / kWarps);
   const cudaStream_t stream = get_current_cuda_stream(device);
-  const uintptr_t addresses = reinterpret_cast<uintptr_t>(p.q) |
-                              reinterpret_cast<uintptr_t>(p.k) |
-                              reinterpret_cast<uintptr_t>(p.v);
-  if ((addresses % 16) == 0 &&
-      ((p.token_stride | p.head_stride | p.page_stride | p.slot_stride) % 8) ==
-          0)
-    pascal_mtp_attention_segments<true><<<grid, kWarps * 32, 0, stream>>>(p);
+  if (q.size(1) == 4)
+    launch_attention<4, 544>(p, stream);
   else
-    pascal_mtp_attention_segments<false><<<grid, kWarps * 32, 0, stream>>>(p);
+    launch_attention<6, 800>(p, stream);
   STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace

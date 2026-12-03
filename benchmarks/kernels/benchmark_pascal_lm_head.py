@@ -28,7 +28,7 @@ def load_inputs(directory, rank, device):
     weight = read("lm_head.weight", slice(rank * 62080, (rank + 1) * 62080))
     gains = 1.0 + read("model.language_model.norm.weight").float()
     generator = torch.Generator().manual_seed(31787)
-    activations = torch.randn(16, 5120, generator=generator)
+    activations = torch.randn(16, weight.shape[1], generator=generator)
     activations *= torch.rsqrt(activations.square().mean(dim=-1, keepdim=True) + 1e-6)
     activations = (activations * gains).half()
     reference = torch.cat(

@@ -244,6 +244,68 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         output = (M, K)
         return (workspace1, workspace2, output)
 
+    def _can_use_pascal_mtp_moe(
+        self,
+        output,
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        activation,
+        global_num_experts,
+        expert_map,
+        a1q_scale,
+        a2_scale,
+        apply_router_weight_on_input,
+    ) -> bool:
+        return (
+            current_platform.is_cuda()
+            and hidden_states.is_cuda
+            and current_platform.is_device_capability(60, hidden_states.get_device())
+            and hasattr(torch.ops._C, "pascal_mtp_moe")
+            and not envs.VLLM_BATCH_INVARIANT
+            and self._lora_context is None
+            and not self.quantization_emulation
+            and self.quant_config.quant_dtype is None
+            and self.quant_config.weight_quant_dtype is None
+            and self.a1_scale is None
+            and self.a2_scale is None
+            and self.w1_scale is None
+            and self.w2_scale is None
+            and self.w1_bias is None
+            and self.w2_bias is None
+            and a1q_scale is None
+            and a2_scale is None
+            and activation == MoEActivation.SILU
+            and self.activation_config.clamp_limit is None
+            and self.activation_config.alpha == 1.0
+            and self.activation_config.beta == 0.0
+            and expert_map is None
+            and global_num_experts in (-1, 256)
+            and not apply_router_weight_on_input
+            and hidden_states.ndim == 2
+            and hidden_states.shape[0] in (1, 2, 4)
+            and hidden_states.shape[1] == 2048
+            and w1.shape == (256, 256, 2048)
+            and w2.shape == (256, 2048, 128)
+            and output.shape == hidden_states.shape
+            and topk_ids.shape == topk_weights.shape == (hidden_states.shape[0], 8)
+            and hidden_states.dtype
+            == w1.dtype
+            == w2.dtype
+            == output.dtype
+            == torch.float16
+            and topk_weights.dtype == torch.float32
+            and topk_ids.dtype in (torch.int32, torch.int64)
+            and all(
+                t.is_contiguous() and t.device == hidden_states.device
+                for t in (hidden_states, w1, w2, output, topk_weights, topk_ids)
+            )
+            and w1.storage_offset() % 8 == 0
+            and w2.storage_offset() % 8 == 0
+        )
+
     def apply(
         self,
         output: torch.Tensor,
@@ -262,6 +324,25 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
+        if self._can_use_pascal_mtp_moe(
+            output,
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            activation,
+            global_num_experts,
+            expert_map,
+            a1q_scale,
+            a2_scale,
+            apply_router_weight_on_input,
+        ):
+            torch.ops._C.pascal_mtp_moe(
+                output, hidden_states, w1, w2, topk_weights, topk_ids
+            )
+            return
+
         # Check constraints.
         if self.quant_config.use_int4_w4a16:
             assert hidden_states.size(-1) // 2 == w1.size(2), "Hidden size mismatch"

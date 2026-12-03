@@ -6,6 +6,9 @@ The default cases reproduce the single-request chunks observed with Qwen3.8-27B
 on four P100s. Select --batch-sizes 2 4 to exercise heterogeneous packed
 batches. Each result measures one attention layer on one TP rank; batch size
 counts sequences in that layer call, independently of HTTP concurrency.
+Select --heads 4 for Qwen3.6 MoE TP4 (544-token pages) and its observed
+single-request chunks. Mixed-sequence cases still use the dense model's
+query/KV footprints as synthetic controls when --heads 4 is selected.
 """
 
 import argparse
@@ -23,6 +26,12 @@ HEADS, DIM, PAGE = 6, 256, 800
 CHUNKS = {
     4096: ((3200, 3200), (896, 4096)),
     32768: ((8000, 8000), (8000, 16000), (8000, 24000), (7200, 31200), (1568, 32768)),
+}
+
+# Observed opt4 MoE prefill chunks with TP4, max_batch_tokens8192 and page544.
+MOE_CHUNKS = {
+    4096: ((3264, 3264), (832, 4096)),
+    32768: ((8160, 8160), (8160, 16320), (8160, 24480), (7616, 32096), (672, 32768)),
 }
 
 # Each pair is (new query tokens, total valid KV tokens) for one request.
@@ -164,8 +173,8 @@ def run_case(
         use_mm_prefix=False,
         max_mm_ranges=0,
         mm_prefix_clamp_sliding_window=False,
-        total_num_q_blocks=offsets[-1] // 5 + batch_size,
-        BLOCK_Q=5,
+        total_num_q_blocks=offsets[-1] // (32 // HEADS) + batch_size,
+        BLOCK_Q=32 // HEADS,
         BLOCK_M=32,
         num_seqs=batch_size,
         num_query_heads=HEADS,
@@ -216,6 +225,8 @@ def run_case(
                     "prompt_tokens": context,
                     "case": case,
                     "batch_size": batch_size,
+                    "query_heads": HEADS,
+                    "page_size": PAGE,
                     "query_tokens": offsets[-1],
                     "kv_tokens": max(kv_lens),
                     "query_lens": query_lens,
@@ -236,6 +247,7 @@ def run_case(
 
 
 def main():
+    global HEADS, PAGE
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--contexts", type=int, choices=tuple(CHUNKS), nargs="+", default=list(CHUNKS)
@@ -248,9 +260,17 @@ def main():
         default=[1],
         help="Sequences packed in one layer call (default: single-sequence controls).",
     )
+    parser.add_argument(
+        "--heads",
+        type=int,
+        choices=(4, 6),
+        default=6,
+        help="TP4 query heads; selects page544 for 4 or page800 for 6.",
+    )
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--reference-query-chunk", type=int, default=32)
     args = parser.parse_args()
+    HEADS, PAGE = args.heads, 544 if args.heads == 4 else 800
     if min(args.repeats, args.reference_query_chunk) < 1:
         parser.error("repeat count and reference query chunk must be positive")
     from vllm import _custom_ops  # noqa: F401 - load the CUDA operator
@@ -266,9 +286,10 @@ def main():
         parser.error("multi-sequence cases require the Pascal multi-sequence operator")
     torch.manual_seed(192)
     torch.set_float32_matmul_precision("highest")
+    single_chunks = MOE_CHUNKS if args.heads == 4 else CHUNKS
     for context in args.contexts:
         if 1 in args.batch_sizes:
-            for q_len, kv_len in CHUNKS[context]:
+            for q_len, kv_len in single_chunks[context]:
                 run_case(
                     context,
                     "single",
@@ -277,6 +298,8 @@ def main():
                     args.reference_query_chunk,
                 )
         for label, sequences in MIXED_CHUNKS[context].items():
+            if args.heads == 4:
+                label = "synthetic-dense-footprint-" + label
             if len(sequences) in args.batch_sizes:
                 run_case(
                     context, label, sequences, args.repeats, args.reference_query_chunk

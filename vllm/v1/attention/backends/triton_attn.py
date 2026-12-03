@@ -190,7 +190,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         self.pascal_prefill = (
             current_platform.is_cuda()
             and current_platform.is_device_capability(60)
-            and self.num_heads_q == 6
+            and (self.num_heads_q, self.block_size) in ((4, 544), (6, 800))
             and self.num_heads_kv == 1
             and self.headdim == 256
             # Adaptive verification can exceed individual CPU query bounds.

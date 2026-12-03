@@ -66,11 +66,11 @@ __device__ __forceinline__ void row_projection(const half* __restrict__ input,
   }
 }
 
-template <int M>
+template <int M, int Hidden>
 __global__ void __launch_bounds__(kThreads)
     gp100_lm_head(const half* __restrict__ input,
                   const half* __restrict__ weight, half* __restrict__ output) {
-  row_projection<M>(input, weight, output, kVocabShard, kHidden);
+  row_projection<M>(input, weight, output, kVocabShard, Hidden);
 }
 
 template <int M>
@@ -81,17 +81,18 @@ __global__ void __launch_bounds__(kThreads)
   row_projection<M>(input, weight, output, n, k);
 }
 
-// GDN has only 24 output rows per rank. Give each token/row a full CTA
-// to parallelize its long dot product, then reduce the eight FP32 warp sums.
+// GDN has few output rows per rank. Give each token/row a full CTA
+// to parallelize its dot product, then reduce the eight FP32 warp sums.
 constexpr int kBaRows = 24;
 constexpr int kBaThreads = 256;
+template <int Rows, int Hidden>
 __global__ void __launch_bounds__(kBaThreads)
     gp100_ba_projection(const half* __restrict__ input,
                         const half* __restrict__ weight,
                         half* __restrict__ output) {
   const int m = blockIdx.y;
   const int row = blockIdx.x;
-  constexpr int packs = kHidden / 8;
+  constexpr int packs = Hidden / 8;
   const auto* x = reinterpret_cast<const uint4*>(input) + m * packs;
   const auto* w = reinterpret_cast<const uint4*>(weight) + row * packs;
   float sum = 0.0f;
@@ -114,7 +115,30 @@ __global__ void __launch_bounds__(kBaThreads)
     for (int offset = kBaThreads / 64; offset > 0; offset /= 2) {
       sum += __shfl_down_sync(0xffffffff, sum, offset);
     }
-    if (threadIdx.x == 0) output[m * kBaRows + row] = __float2half_rn(sum);
+    if (threadIdx.x == 0) output[m * Rows + row] = __float2half_rn(sum);
+  }
+}
+
+template <int Hidden>
+void launch_lm_head(const half* x, const half* w, half* y, int64_t m,
+                    cudaStream_t stream) {
+  constexpr int blocks = kVocabShard / (kThreads / 32);
+  switch (m) {
+    case 1:
+      gp100_lm_head<1, Hidden><<<blocks, kThreads, 0, stream>>>(x, w, y);
+      break;
+    case 2:
+      gp100_lm_head<2, Hidden><<<blocks, kThreads, 0, stream>>>(x, w, y);
+      break;
+    case 4:
+      gp100_lm_head<4, Hidden><<<blocks, kThreads, 0, stream>>>(x, w, y);
+      break;
+    case 8:
+      gp100_lm_head<8, Hidden><<<blocks, kThreads, 0, stream>>>(x, w, y);
+      break;
+    case 16:
+      gp100_lm_head<16, Hidden><<<blocks, kThreads, 0, stream>>>(x, w, y);
+      break;
   }
 }
 
@@ -132,10 +156,11 @@ Tensor pascal_lm_head(Tensor input, Tensor weight) {
   STD_TORCH_CHECK(input.scalar_type() == torch::headeronly::ScalarType::Half &&
                       weight.scalar_type() == input.scalar_type(),
                   "pascal_lm_head expects FP16 inputs");
-  STD_TORCH_CHECK(input.dim() == 2 && weight.dim() == 2 &&
-                      input.size(1) == kHidden && weight.size(1) == kHidden &&
-                      weight.size(0) == kVocabShard,
-                  "pascal_lm_head expects [M, 5120] and [62080, 5120]");
+  STD_TORCH_CHECK(
+      input.dim() == 2 && weight.dim() == 2 &&
+          (input.size(1) == kHidden || input.size(1) == 2048) &&
+          weight.size(1) == input.size(1) && weight.size(0) == kVocabShard,
+      "pascal_lm_head expects [M, K] and [62080, K], K=2048 or 5120");
   STD_TORCH_CHECK(input.is_contiguous() && weight.is_contiguous(),
                   "pascal_lm_head expects contiguous inputs");
   const int64_t m = input.size(0);
@@ -152,23 +177,10 @@ Tensor pascal_lm_head(Tensor input, Tensor weight) {
   const auto* w = static_cast<const half*>(weight.const_data_ptr());
   auto* y = static_cast<half*>(output.data_ptr());
   const auto stream = get_current_cuda_stream(input.get_device_index());
-  constexpr int blocks = kVocabShard / (kThreads / 32);
-  switch (m) {
-    case 1:
-      gp100_lm_head<1><<<blocks, kThreads, 0, stream>>>(x, w, y);
-      break;
-    case 2:
-      gp100_lm_head<2><<<blocks, kThreads, 0, stream>>>(x, w, y);
-      break;
-    case 4:
-      gp100_lm_head<4><<<blocks, kThreads, 0, stream>>>(x, w, y);
-      break;
-    case 8:
-      gp100_lm_head<8><<<blocks, kThreads, 0, stream>>>(x, w, y);
-      break;
-    case 16:
-      gp100_lm_head<16><<<blocks, kThreads, 0, stream>>>(x, w, y);
-      break;
+  if (input.size(1) == 2048) {
+    launch_lm_head<2048>(x, w, y, m, stream);
+  } else {
+    launch_lm_head<kHidden>(x, w, y, m, stream);
   }
   STD_CUDA_KERNEL_LAUNCH_CHECK();
   return output;
@@ -190,10 +202,12 @@ Tensor pascal_fp16_projection(Tensor input, Tensor weight) {
   const auto m = input.size(0);
   const auto n = weight.size(0);
   const auto k = weight.size(1);
-  const bool ba = n == kBaRows && k == kHidden;
+  const bool ba = (n == kBaRows && k == kHidden) || (n == 16 && k == 2048);
   const bool mtp = (n == 1280 && k == 10240) || (n == 3584 && k == kHidden) ||
                    (n == 5120 && k == 1536) || (n == 8704 && k == kHidden) ||
-                   (n == 5120 && k == 4352);
+                   (n == 5120 && k == 4352) || (n == 512 && k == 4096) ||
+                   (n == 2560 && k == 2048) || (n == 2048 && k == 1024) ||
+                   (n == 256 && k == 2048) || (n == 2048 && k == 128);
   const torch::stable::accelerator::DeviceGuard guard(input.get_device_index());
   const auto* props = get_device_prop();
   STD_TORCH_CHECK(props->major == 6 && props->minor == 0,
@@ -212,7 +226,13 @@ Tensor pascal_fp16_projection(Tensor input, Tensor weight) {
   const auto stream = get_current_cuda_stream(input.get_device_index());
   const int blocks = n / (kThreads / 32);
   if (ba) {
-    gp100_ba_projection<<<dim3(kBaRows, 4), kBaThreads, 0, stream>>>(x, w, y);
+    if (k == 2048) {
+      gp100_ba_projection<16, 2048>
+          <<<dim3(16, 4), kBaThreads, 0, stream>>>(x, w, y);
+    } else {
+      gp100_ba_projection<kBaRows, kHidden>
+          <<<dim3(kBaRows, 4), kBaThreads, 0, stream>>>(x, w, y);
+    }
   } else if (m == 1) {
     gp100_mtp_projection<1><<<blocks, kThreads, 0, stream>>>(x, w, y, n, k);
   } else {

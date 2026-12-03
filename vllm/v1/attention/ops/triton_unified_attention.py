@@ -1106,7 +1106,7 @@ def unified_attention(
         if (
             capability == (6, 0)
             and 1 <= num_seqs <= 8
-            and num_query_heads == 6
+            and (num_query_heads, k.shape[1]) in ((4, 544), (6, 800))
             and k.shape[2] == v.shape[2] == 1
             and head_size == 256
             and 128 <= max_seqlen_q <= 8192
@@ -1118,7 +1118,7 @@ def unified_attention(
             and softcap == 0
             and window_size == (-1, -1)
             and k.dtype == v.dtype == out.dtype == torch.float16
-            and k.shape[1] == v.shape[1] == 800
+            and k.shape[1] == v.shape[1]
             and q.stride(-1) == k.stride(-1) == v.stride(-1) == out.stride(-1) == 1
             and block_table.dtype
             == seqused_k.dtype
@@ -1396,7 +1396,7 @@ def _pascal_splitd_attention(
         qp = triton.next_power_of_2(num_queries_per_kv)
         tile = max(1, min(16, 16384 // (qp * head_size_padded)))
         segs = num_par_softmax_segments if use_3d else 1
-        if max_seqlen_q > 1 and head_size == 256 and num_queries_per_kv == 6:
+        if max_seqlen_q > 1 and head_size == 256 and num_queries_per_kv in (4, 6):
             # A smaller tile and warp count reduce register pressure for MTP.
             warps, tile = 2, 4
             # The FP32 workspace is contiguous. Reuse unused packed-query
@@ -1411,8 +1411,8 @@ def _pascal_splitd_attention(
             is_sm60
             and use_3d
             and num_seqs == 1
-            and num_query_heads == 6
-            and k.shape[2] == 1
+            and (num_query_heads, k.shape[1]) in ((4, 544), (6, 800))
+            and k.shape[2] == v.shape[2] == 1
             and head_size == 256
         )
         wide_split = (
@@ -1421,14 +1421,14 @@ def _pascal_splitd_attention(
                 x.is_contiguous() and x.dtype == torch.float32
                 for x in (softmax_segm_output, softmax_segm_max, softmax_segm_expsum)
             )
-            and softmax_segm_output.numel() >= q.shape[0] * 6 * 128 * 256
+            and softmax_segm_output.numel() >= q.shape[0] * num_query_heads * 128 * 256
             and min(softmax_segm_max.numel(), softmax_segm_expsum.numel())
-            >= q.shape[0] * 6 * 128
+            >= q.shape[0] * num_query_heads * 128
         )
         native_mtp = (
             wide_split
             and max_seqlen_q == 4
-            and k.shape[1] == 800
+            and k.shape[1] == v.shape[1]
             and softcap == 0
             and window_size[0] == -1
             and k.dtype == v.dtype == torch.float16

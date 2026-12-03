@@ -17,7 +17,6 @@ namespace {
 using torch::headeronly::ScalarType;
 using torch::stable::Tensor;
 
-constexpr int kHeads = 6;
 constexpr int kDim = 256;
 constexpr int kQueryTile = 1024;
 constexpr int kKeyTile = 1024;
@@ -41,6 +40,7 @@ __device__ inline int query_count(const Attention& a) {
              : 0;
 }
 
+template <int kHeads>
 __global__ void gather_query(Attention a, float* query, int q0) {
   const int row = blockIdx.x, d = threadIdx.x, count = query_count(a);
   const int tok = q0 + row / kHeads - (a.q_capacity - count);
@@ -78,6 +78,7 @@ __device__ float warp_sum(float value) {
   return value;
 }
 
+template <int kHeads>
 __global__ void online_softmax(Attention a, const float* __restrict__ scores,
                                float* __restrict__ probabilities, float* maxima,
                                float* sums, float* rescale, int q0, int k0,
@@ -131,6 +132,7 @@ __global__ void online_softmax(Attention a, const float* __restrict__ scores,
   }
 }
 
+template <int kHeads>
 __global__ void merge_output(Attention a, const float* chunk, float* accum,
                              const float* sums, const float* rescale, int q0,
                              bool first, bool last) {
@@ -173,12 +175,14 @@ class HostScalars {
   cublasPointerMode_t previous_;
 };
 
+template <int kHeads>
 int64_t workspace_size(int query_capacity, int key_capacity) {
   const int rows = std::min(kQueryTile, query_capacity) * kHeads;
   const int cols = std::min(kKeyTile, key_capacity);
   return 3 * rows * kDim + 2 * cols * kDim + 2 * rows * cols + 3 * rows;
 }
 
+template <int kHeads>
 void launch_attention(const Attention& a, float* workspace,
                       cublasHandle_t handle, cudaStream_t stream) {
   const int qt = std::min(kQueryTile, a.q_capacity),
@@ -197,7 +201,7 @@ void launch_attention(const Attention& a, float* workspace,
   const float one = 1, zero = 0;
   for (int q0 = 0; q0 < a.q_capacity; q0 += qt) {
     const int tokens = std::min(qt, a.q_capacity - q0), rows = tokens * kHeads;
-    gather_query<<<rows, kDim, 0, stream>>>(a, query, q0);
+    gather_query<kHeads><<<rows, kDim, 0, stream>>>(a, query, q0);
     // Right-align the live queries inside the captured capacity. The largest
     // visible key for virtual row v is length-q_capacity+v, even on replay.
     const int limit = std::max(
@@ -208,17 +212,18 @@ void launch_attention(const Attention& a, float* workspace,
       check_blas(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, cols, rows, kDim,
                              &a.scale, keys, kDim, query, kDim, &zero, scores,
                              cols));
-      online_softmax<<<rows, kSoftmaxThreads, 0, stream>>>(
+      online_softmax<kHeads><<<rows, kSoftmaxThreads, 0, stream>>>(
           a, scores, prob, maxima, sums, rescale, q0, k0, cols);
       check_blas(cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N, kDim, rows, cols,
                              &one, values, kDim, prob, cols, &zero, chunk,
                              kDim));
-      merge_output<<<rows, kDim, 0, stream>>>(a, chunk, accum, sums, rescale,
-                                              q0, k0 == 0, k0 + cols == limit);
+      merge_output<kHeads><<<rows, kDim, 0, stream>>>(
+          a, chunk, accum, sums, rescale, q0, k0 == 0, k0 + cols == limit);
     }
   }
 }
 
+template <int kHeads>
 void run_attention(Tensor out, Tensor q, Tensor k, Tensor v, Tensor table,
                    Tensor starts, Tensor lengths,
                    const std::vector<int64_t>& query_lens,
@@ -243,7 +248,8 @@ void run_attention(Tensor out, Tensor q, Tensor k, Tensor v, Tensor table,
                     "invalid Pascal prefill sequence bounds");
     max_kv = std::max(max_kv, kv_lens[i]);
     if (query_lens[i] > 0)
-      scratch = std::max(scratch, workspace_size(query_lens[i], kv_lens[i]));
+      scratch =
+          std::max(scratch, workspace_size<kHeads>(query_lens[i], kv_lens[i]));
   }
   STD_TORCH_CHECK(q.is_cuda(), "pascal_prefill_attention requires CUDA");
   const auto device = q.get_device_index();
@@ -259,7 +265,7 @@ void run_attention(Tensor out, Tensor q, Tensor k, Tensor v, Tensor table,
                       q.size(1) == kHeads && out.size(1) == kHeads &&
                       q.size(2) == kDim && out.size(2) == kDim &&
                       q.stride(2) == 1 && out.stride(2) == 1,
-                  "expected [tokens,6,256] query and output");
+                  "expected matching [tokens,4/6,256] query and output");
   STD_TORCH_CHECK(k.dim() == 4 && v.dim() == 4 && k.size(0) == v.size(0) &&
                       k.size(0) > 0 && k.size(1) == v.size(1) &&
                       k.size(1) > 0 &&
@@ -322,16 +328,31 @@ void run_attention(Tensor out, Tensor q, Tensor k, Tensor v, Tensor table,
     row.length += i;
     row.q_capacity = static_cast<int>(query_lens[i]);
     row.k_capacity = static_cast<int>(kv_lens[i]);
-    launch_attention(row, static_cast<float*>(workspace.data_ptr()), handle,
-                     stream);
+    launch_attention<kHeads>(row, static_cast<float*>(workspace.data_ptr()),
+                             handle, stream);
   }
   STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
+void dispatch_attention(Tensor out, Tensor q, Tensor k, Tensor v, Tensor table,
+                        Tensor starts, Tensor lengths,
+                        const std::vector<int64_t>& query_lens,
+                        const std::vector<int64_t>& kv_lens, double scale,
+                        bool multi) {
+  STD_TORCH_CHECK(q.dim() == 3 && (q.size(1) == 4 || q.size(1) == 6),
+                  "expected four or six query heads");
+  if (q.size(1) == 4)
+    run_attention<4>(out, q, k, v, table, starts, lengths, query_lens, kv_lens,
+                     scale, multi);
+  else
+    run_attention<6>(out, q, k, v, table, starts, lengths, query_lens, kv_lens,
+                     scale, multi);
+}
+
 void pascal_prefill_attention(Tensor out, Tensor q, Tensor k, Tensor v,
                               Tensor table, Tensor starts, Tensor lengths,
                               int64_t max_kv, double scale) {
-  run_attention(out, q, k, v, table, starts, lengths, {q.size(0)}, {max_kv},
-                scale, false);
+  dispatch_attention(out, q, k, v, table, starts, lengths, {q.size(0)},
+                     {max_kv}, scale, false);
 }
 
 void pascal_prefill_attention_multi(Tensor out, Tensor q, Tensor k, Tensor v,
@@ -339,8 +360,8 @@ void pascal_prefill_attention_multi(Tensor out, Tensor q, Tensor k, Tensor v,
                                     std::vector<int64_t> query_lens,
                                     std::vector<int64_t> kv_lens,
                                     double scale) {
-  run_attention(out, q, k, v, table, starts, lengths, query_lens, kv_lens,
-                scale, true);
+  dispatch_attention(out, q, k, v, table, starts, lengths, query_lens, kv_lens,
+                     scale, true);
 }
 }  // namespace
 

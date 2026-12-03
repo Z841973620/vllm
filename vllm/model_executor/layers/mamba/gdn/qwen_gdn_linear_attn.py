@@ -641,7 +641,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and vllm_config.model_config.dtype == torch.float16
             and self.head_k_dim == self.head_v_dim == 128
             and self.num_k_heads // self.tp_size == 4
-            and self.num_v_heads // self.tp_size == 12
+            and self.num_v_heads // self.tp_size in (8, 12)
         )
         self.gdn_decode_kernel = envs.VLLM_GDN_DECODE_KERNEL.strip().lower()
         if self.gdn_decode_kernel == "cuda" and current_platform.is_cuda_alike():

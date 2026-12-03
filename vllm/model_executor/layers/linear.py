@@ -163,7 +163,7 @@ class LinearMethodBase(QuantizeMethodBase):
         raise NotImplementedError
 
 
-# Local TP4 shard shapes of the Qwen3.5-architecture 27B decoder.
+# Local TP4 shard shapes of the Qwen3.5-architecture 27B and 35B MoE decoders.
 _GP100_PROJECTION_SUFFIXES = {
     (1280, 10240): ".mtp.fc",
     (3584, 5120): ".mtp.layers.0.self_attn.qkv_proj",
@@ -171,6 +171,12 @@ _GP100_PROJECTION_SUFFIXES = {
     (8704, 5120): ".mtp.layers.0.mlp.gate_up_proj",
     (5120, 4352): ".mtp.layers.0.mlp.down_proj",
     (24, 5120): ".linear_attn.in_proj_ba",
+    (512, 4096): ".mtp.fc",
+    (2560, 2048): ".mtp.layers.0.self_attn.qkv_proj",
+    (2048, 1024): ".mtp.layers.0.self_attn.o_proj",
+    (256, 2048): ".mtp.layers.0.mlp.shared_expert.gate_up_proj",
+    (2048, 128): ".mtp.layers.0.mlp.shared_expert.down_proj",
+    (16, 2048): ".linear_attn.in_proj_ba",
 }
 
 

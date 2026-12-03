@@ -25,10 +25,19 @@ pytestmark = pytest.mark.skipif(
         ("mtp.layers.0.mlp.gate_up_proj", 8704, 5120),
         ("mtp.layers.0.mlp.down_proj", 5120, 4352),
         ("model.layers.0.linear_attn.in_proj_ba", 24, 5120),
+        ("mtp.fc", 512, 4096),
+        ("mtp.layers.0.self_attn.qkv_proj", 2560, 2048),
+        ("mtp.layers.0.self_attn.o_proj", 2048, 1024),
+        ("mtp.layers.0.mlp.shared_expert.gate_up_proj", 256, 2048),
+        ("mtp.layers.0.mlp.shared_expert.down_proj", 2048, 128),
+        ("model.layers.0.linear_attn.in_proj_ba", 16, 2048),
     ],
 )
 @torch.inference_mode()
 def test_gp100_projection_graph_replay(prefix, n, k):
+    # Each shape exercises its own symbolic graph; do not share the Dynamo
+    # code-object cache across the parametrized projection cases.
+    torch._dynamo.reset()
     torch.manual_seed(431)
     layer = torch.nn.Module()
     layer.prefix = prefix
@@ -77,7 +86,7 @@ def test_gp100_projection_graph_replay(prefix, n, k):
     torch.testing.assert_close(
         method.apply(layer, xs), method.apply(layer, x[:1]), atol=0, rtol=0
     )
-    if n == 24:
+    if n <= 24:
         torch.testing.assert_close(
             method.apply(layer, xs), F.linear(xs, layer.weight), atol=0, rtol=0
         )
@@ -93,3 +102,36 @@ def test_gp100_projection_graph_replay(prefix, n, k):
     outside = UnquantizedLinearMethod()
     outside.process_weights_after_loading(layer)
     assert outside._gemm_impl is default_unquantized_gemm
+
+
+@pytest.mark.parametrize("k", [2048, 5120])
+@torch.inference_mode()
+def test_gp100_lm_head_graph_replay_matches_fp32(k):
+    # Both decoder widths share the vocab shard but use separate CUDA instances.
+    torch.manual_seed(432)
+    weight = torch.randn(62080, k, device="cuda", dtype=torch.float16) * 0.02
+    rows = torch.tensor([0, 1, 31, 128, 8191, 62079], device="cuda")
+    sampled_weights = weight[rows].cpu().float()
+    for m in (1, 2, 4, 8, 16):
+        x = torch.randn(m, k, device="cuda", dtype=torch.float16)
+        torch.ops._C.pascal_lm_head(x, weight)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = torch.ops._C.pascal_lm_head(x, weight)
+        x.normal_()
+        graph.replay()
+        expected = x.cpu().float() @ sampled_weights.T
+        torch.testing.assert_close(
+            result[:, rows].cpu().float(), expected, atol=0.005, rtol=0.001
+        )
+        assert torch.isfinite(result).all()
+
+    # Contiguous tensors with an odd storage offset need the alignment copy.
+    shifted_x = torch.empty(k + 1, device="cuda", dtype=torch.float16)[1:].view(1, k)
+    shifted_x.copy_(x[:1])
+    torch.testing.assert_close(
+        torch.ops._C.pascal_lm_head(shifted_x, weight),
+        torch.ops._C.pascal_lm_head(x[:1], weight),
+        atol=0,
+        rtol=0,
+    )

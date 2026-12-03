@@ -157,9 +157,9 @@ class LogitsProcessor(PluggableLayer):
                 and hidden_states.dtype == torch.float16
                 and hidden_states.ndim == 2
                 and hidden_states.shape[0] in (1, 2, 4, 8, 16)
-                and hidden_states.shape[1] == 5120
+                and hidden_states.shape[1] in (2048, 5120)
                 and hidden_states.is_contiguous()
-                and lm_head.weight.shape == (62080, 5120)
+                and lm_head.weight.shape == (62080, hidden_states.shape[1])
                 and lm_head.weight.dtype == torch.float16
                 and lm_head.weight.device == hidden_states.device
                 and lm_head.weight.is_contiguous()
