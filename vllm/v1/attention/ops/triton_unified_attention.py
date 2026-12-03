@@ -872,6 +872,7 @@ def unified_attention(
     # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window.
     # Default False keeps the original behavior for every other model.
     mm_prefix_clamp_sliding_window: bool = False,
+    pascal_prefill_metadata: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
 ):
     # Resolve causal: bool or per-seq tensor.
     use_per_seq_causal = isinstance(causal, torch.Tensor)
@@ -1100,11 +1101,11 @@ def unified_attention(
         ):
             # Segment scratch is indexed by packed query token, not by sequence.
             use_3d = q.shape[0] <= softmax_segm_output.shape[0]
-        # Bound the new prefill path to validated single-request shapes.
+        # Bound the native prefill paths to validated shapes.
         # Capture metadata can use the full model length as an upper bound.
         if (
             capability == (6, 0)
-            and num_seqs == 1
+            and 1 <= num_seqs <= 8
             and num_query_heads == 6
             and k.shape[2] == v.shape[2] == 1
             and head_size == 256
@@ -1123,25 +1124,55 @@ def unified_attention(
             == seqused_k.dtype
             == cu_seqlens_q.dtype
             == torch.int32
-            and block_table.shape[0] == 1
+            and block_table.shape[0] == num_seqs
             and block_table.shape[1] * k.shape[1] >= max_seqlen_k
             and block_table.stride(1) == 1
-            and cu_seqlens_q.numel() == 2
+            and cu_seqlens_q.numel() == num_seqs + 1
             and cu_seqlens_q.is_contiguous()
             and hasattr(torch.ops._C, "pascal_prefill_attention")
         ):
-            torch.ops._C.pascal_prefill_attention(
-                out,
-                q,
-                k,
-                v,
-                block_table,
-                cu_seqlens_q,
-                seqused_k,
-                max_seqlen_k,
-                softmax_scale,
-            )
-            return
+            if num_seqs == 1:
+                torch.ops._C.pascal_prefill_attention(
+                    out,
+                    q,
+                    k,
+                    v,
+                    block_table,
+                    cu_seqlens_q,
+                    seqused_k,
+                    max_seqlen_k,
+                    softmax_scale,
+                )
+                return
+            if (
+                pascal_prefill_metadata is not None
+                and hasattr(torch.ops._C, "pascal_prefill_attention_multi")
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                q_lens, kv_lens = pascal_prefill_metadata
+                if (
+                    len(q_lens) == len(kv_lens) == num_seqs
+                    and sum(q_lens) <= q.shape[0]
+                    and all(0 <= n <= max_seqlen_q for n in q_lens)
+                    and any(n >= 128 for n in q_lens)
+                    and all(
+                        0 <= kv <= max_seqlen_k and (n == 0 or kv > 0)
+                        for n, kv in zip(q_lens, kv_lens)
+                    )
+                ):
+                    torch.ops._C.pascal_prefill_attention_multi(
+                        out,
+                        q,
+                        k,
+                        v,
+                        block_table,
+                        cu_seqlens_q,
+                        seqused_k,
+                        list(q_lens),
+                        list(kv_lens),
+                        softmax_scale,
+                    )
+                    return
         _pascal_splitd_attention(
             q,
             k,

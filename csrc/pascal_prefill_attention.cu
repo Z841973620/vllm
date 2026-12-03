@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <vector>
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -28,13 +29,16 @@ struct Attention {
   const int *table, *starts, *length;
   int64_t q_token, q_head, out_token, out_head, k_block, k_slot, v_block,
       v_slot, blocks;
-  int q_capacity, k_capacity, page;
+  int q_capacity, k_capacity, page, q_storage;
   float scale;
 };
 
 __device__ inline int query_count(const Attention& a) {
   const int begin = a.starts[0], end = a.starts[1];
-  return begin >= 0 && end >= begin && end <= a.q_capacity ? end - begin : 0;
+  return begin >= 0 && end >= begin && end <= a.q_storage &&
+                 end - begin <= a.q_capacity
+             ? end - begin
+             : 0;
 }
 
 __global__ void gather_query(Attention a, float* query, int q0) {
@@ -169,82 +173,18 @@ class HostScalars {
   cublasPointerMode_t previous_;
 };
 
-void pascal_prefill_attention(Tensor out, Tensor q, Tensor k, Tensor v,
-                              Tensor table, Tensor starts, Tensor lengths,
-                              int64_t max_kv, double scale) {
-  STD_TORCH_CHECK(q.is_cuda(), "pascal_prefill_attention requires CUDA");
-  const auto device = q.get_device_index();
-  for (const auto* t : {&out, &k, &v, &table, &starts, &lengths})
-    STD_TORCH_CHECK(t->is_cuda() && t->get_device_index() == device,
-                    "expected all tensors on the same CUDA device");
-  STD_TORCH_CHECK(q.scalar_type() == ScalarType::Half &&
-                      out.scalar_type() == ScalarType::Half &&
-                      k.scalar_type() == ScalarType::Half &&
-                      v.scalar_type() == ScalarType::Half,
-                  "expected FP16 query, KV and output");
-  STD_TORCH_CHECK(q.dim() == 3 && out.dim() == 3 && q.size(0) == out.size(0) &&
-                      q.size(1) == kHeads && out.size(1) == kHeads &&
-                      q.size(2) == kDim && out.size(2) == kDim &&
-                      q.stride(2) == 1 && out.stride(2) == 1,
-                  "expected [tokens,6,256] query and output");
-  STD_TORCH_CHECK(k.dim() == 4 && v.dim() == 4 && k.size(0) == v.size(0) &&
-                      k.size(0) > 0 && k.size(1) == v.size(1) &&
-                      k.size(1) > 0 &&
-                      k.size(1) <= std::numeric_limits<int>::max() &&
-                      k.size(2) == 1 && v.size(2) == 1 && k.size(3) == kDim &&
-                      v.size(3) == kDim && k.stride(3) == 1 && v.stride(3) == 1,
-                  "expected paged [blocks,page,1,256] KV");
-  constexpr int kSafeLimit = std::numeric_limits<int>::max() - kKeyTile;
-  STD_TORCH_CHECK(q.size(0) > 4 && q.size(0) <= kSafeLimit && max_kv > 0 &&
-                      max_kv <= kSafeLimit,
-                  "invalid Pascal prefill dimensions");
-  STD_TORCH_CHECK(table.scalar_type() == ScalarType::Int && table.dim() == 2 &&
-                      table.size(0) == 1 && table.stride(1) == 1 &&
-                      table.size(1) >= (max_kv + k.size(1) - 1) / k.size(1) &&
-                      lengths.scalar_type() == ScalarType::Int &&
-                      lengths.numel() == 1 &&
-                      starts.scalar_type() == ScalarType::Int &&
-                      starts.numel() == 2 && starts.is_contiguous(),
-                  "invalid single-request paged metadata");
+int64_t workspace_size(int query_capacity, int key_capacity) {
+  const int rows = std::min(kQueryTile, query_capacity) * kHeads;
+  const int cols = std::min(kKeyTile, key_capacity);
+  return 3 * rows * kDim + 2 * cols * kDim + 2 * rows * cols + 3 * rows;
+}
 
-  const torch::stable::accelerator::DeviceGuard guard(device);
-  const auto* props = get_device_prop();
-  STD_TORCH_CHECK(props->major == 6 && props->minor == 0,
-                  "pascal_prefill_attention requires SM60");
-  const auto stream = get_current_cuda_stream(device);
-  const auto handle = get_current_cuda_blas_handle();
-  cudaStream_t handle_stream;
-  check_blas(cublasGetStream(handle, &handle_stream));
-  STD_TORCH_CHECK(stream == handle_stream,
-                  "cuBLAS handle is not on the current stream");
-  const HostScalars host_scalars(handle);
-  const Attention a{static_cast<const half*>(q.const_data_ptr()),
-                    static_cast<const half*>(k.const_data_ptr()),
-                    static_cast<const half*>(v.const_data_ptr()),
-                    static_cast<half*>(out.data_ptr()),
-                    static_cast<const int*>(table.const_data_ptr()),
-                    static_cast<const int*>(starts.const_data_ptr()),
-                    static_cast<const int*>(lengths.const_data_ptr()),
-                    q.stride(0),
-                    q.stride(1),
-                    out.stride(0),
-                    out.stride(1),
-                    k.stride(0),
-                    k.stride(1),
-                    v.stride(0),
-                    v.stride(1),
-                    k.size(0),
-                    static_cast<int>(q.size(0)),
-                    static_cast<int>(max_kv),
-                    static_cast<int>(k.size(1)),
-                    static_cast<float>(scale)};
+void launch_attention(const Attention& a, float* workspace,
+                      cublasHandle_t handle, cudaStream_t stream) {
   const int qt = std::min(kQueryTile, a.q_capacity),
             kt = std::min(kKeyTile, a.k_capacity);
   const int capacity = qt * kHeads;
-  const int64_t floats =
-      3 * capacity * kDim + 2 * kt * kDim + 2 * capacity * kt + 3 * capacity;
-  auto workspace = torch::stable::new_empty(q, {floats}, ScalarType::Float);
-  auto* query = static_cast<float*>(workspace.data_ptr());
+  auto* query = workspace;
   float* keys = query + capacity * kDim;
   float* values = keys + kt * kDim;
   float* scores = values + kt * kDim;
@@ -277,7 +217,130 @@ void pascal_prefill_attention(Tensor out, Tensor q, Tensor k, Tensor v,
                                               q0, k0 == 0, k0 + cols == limit);
     }
   }
+}
+
+void run_attention(Tensor out, Tensor q, Tensor k, Tensor v, Tensor table,
+                   Tensor starts, Tensor lengths,
+                   const std::vector<int64_t>& query_lens,
+                   const std::vector<int64_t>& kv_lens, double scale,
+                   bool multi) {
+  constexpr int kSafeLimit = std::numeric_limits<int>::max() - kKeyTile;
+  STD_TORCH_CHECK(q.dim() == 3 && q.size(0) > (multi ? 0 : 4) &&
+                      q.size(0) <= (multi ? 8192 : kSafeLimit),
+                  "invalid Pascal prefill dimensions");
+  const int64_t sequences = lengths.numel();
+  STD_TORCH_CHECK(
+      query_lens.size() == sequences && kv_lens.size() == sequences &&
+          (multi ? sequences >= 2 && sequences <= 8 : sequences == 1),
+      "invalid Pascal prefill sequence bounds");
+  int64_t max_kv = 1, scratch = 0;
+  for (int64_t i = 0; i < sequences; ++i) {
+    STD_TORCH_CHECK(query_lens[i] >= 0 && query_lens[i] <= q.size(0) &&
+                        (!multi || query_lens[i] <= 8192) && kv_lens[i] >= 0 &&
+                        kv_lens[i] <= kSafeLimit &&
+                        (query_lens[i] == 0 || kv_lens[i] > 0) &&
+                        (!multi || kv_lens[i] <= 32768),
+                    "invalid Pascal prefill sequence bounds");
+    max_kv = std::max(max_kv, kv_lens[i]);
+    if (query_lens[i] > 0)
+      scratch = std::max(scratch, workspace_size(query_lens[i], kv_lens[i]));
+  }
+  STD_TORCH_CHECK(q.is_cuda(), "pascal_prefill_attention requires CUDA");
+  const auto device = q.get_device_index();
+  for (const auto* t : {&out, &k, &v, &table, &starts, &lengths})
+    STD_TORCH_CHECK(t->is_cuda() && t->get_device_index() == device,
+                    "expected all tensors on the same CUDA device");
+  STD_TORCH_CHECK(q.scalar_type() == ScalarType::Half &&
+                      out.scalar_type() == ScalarType::Half &&
+                      k.scalar_type() == ScalarType::Half &&
+                      v.scalar_type() == ScalarType::Half,
+                  "expected FP16 query, KV and output");
+  STD_TORCH_CHECK(q.dim() == 3 && out.dim() == 3 && q.size(0) == out.size(0) &&
+                      q.size(1) == kHeads && out.size(1) == kHeads &&
+                      q.size(2) == kDim && out.size(2) == kDim &&
+                      q.stride(2) == 1 && out.stride(2) == 1,
+                  "expected [tokens,6,256] query and output");
+  STD_TORCH_CHECK(k.dim() == 4 && v.dim() == 4 && k.size(0) == v.size(0) &&
+                      k.size(0) > 0 && k.size(1) == v.size(1) &&
+                      k.size(1) > 0 &&
+                      k.size(1) <= std::numeric_limits<int>::max() &&
+                      k.size(2) == 1 && v.size(2) == 1 && k.size(3) == kDim &&
+                      v.size(3) == kDim && k.stride(3) == 1 && v.stride(3) == 1,
+                  "expected paged [blocks,page,1,256] KV");
+  STD_TORCH_CHECK(q.size(0) > (multi ? 0 : 4) &&
+                      q.size(0) <= (multi ? 8192 : kSafeLimit) && max_kv > 0 &&
+                      max_kv <= kSafeLimit,
+                  "invalid Pascal prefill dimensions");
+  STD_TORCH_CHECK(table.scalar_type() == ScalarType::Int && table.dim() == 2 &&
+                      table.size(0) == sequences && table.stride(1) == 1 &&
+                      table.size(1) >= (max_kv + k.size(1) - 1) / k.size(1) &&
+                      lengths.scalar_type() == ScalarType::Int &&
+                      lengths.dim() == 1 && lengths.stride(0) == 1 &&
+                      starts.scalar_type() == ScalarType::Int &&
+                      starts.numel() == sequences + 1 && starts.is_contiguous(),
+                  "invalid Pascal prefill paged metadata");
+
+  const torch::stable::accelerator::DeviceGuard guard(device);
+  const auto* props = get_device_prop();
+  STD_TORCH_CHECK(props->major == 6 && props->minor == 0,
+                  "pascal_prefill_attention requires SM60");
+  const auto stream = get_current_cuda_stream(device);
+  const auto handle = get_current_cuda_blas_handle();
+  cudaStream_t handle_stream;
+  check_blas(cublasGetStream(handle, &handle_stream));
+  STD_TORCH_CHECK(stream == handle_stream,
+                  "cuBLAS handle is not on the current stream");
+  const HostScalars host_scalars(handle);
+  const Attention a{static_cast<const half*>(q.const_data_ptr()),
+                    static_cast<const half*>(k.const_data_ptr()),
+                    static_cast<const half*>(v.const_data_ptr()),
+                    static_cast<half*>(out.data_ptr()),
+                    static_cast<const int*>(table.const_data_ptr()),
+                    static_cast<const int*>(starts.const_data_ptr()),
+                    static_cast<const int*>(lengths.const_data_ptr()),
+                    q.stride(0),
+                    q.stride(1),
+                    out.stride(0),
+                    out.stride(1),
+                    k.stride(0),
+                    k.stride(1),
+                    v.stride(0),
+                    v.stride(1),
+                    k.size(0),
+                    static_cast<int>(q.size(0)),
+                    static_cast<int>(max_kv),
+                    static_cast<int>(k.size(1)),
+                    static_cast<int>(q.size(0)),
+                    static_cast<float>(scale)};
+  if (scratch == 0) return;
+  auto workspace = torch::stable::new_empty(q, {scratch}, ScalarType::Float);
+  for (int64_t i = 0; i < sequences; ++i) {
+    if (query_lens[i] == 0) continue;
+    Attention row = a;
+    row.table += i * table.stride(0);
+    row.starts += i;
+    row.length += i;
+    row.q_capacity = static_cast<int>(query_lens[i]);
+    row.k_capacity = static_cast<int>(kv_lens[i]);
+    launch_attention(row, static_cast<float*>(workspace.data_ptr()), handle,
+                     stream);
+  }
   STD_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void pascal_prefill_attention(Tensor out, Tensor q, Tensor k, Tensor v,
+                              Tensor table, Tensor starts, Tensor lengths,
+                              int64_t max_kv, double scale) {
+  run_attention(out, q, k, v, table, starts, lengths, {q.size(0)}, {max_kv},
+                scale, false);
+}
+
+void pascal_prefill_attention_multi(Tensor out, Tensor q, Tensor k, Tensor v,
+                                    Tensor table, Tensor starts, Tensor lengths,
+                                    std::vector<int64_t> query_lens,
+                                    std::vector<int64_t> kv_lens,
+                                    double scale) {
+  run_attention(out, q, k, v, table, starts, lengths, query_lens, kv_lens,
+                scale, true);
 }
 }  // namespace
 
@@ -286,7 +349,14 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "pascal_prefill_attention(Tensor(a!) out, Tensor q, Tensor k, Tensor v, "
       "Tensor table, Tensor starts, Tensor lengths, int max_kv, float scale) "
       "-> ()");
+  ops.def(
+      "pascal_prefill_attention_multi(Tensor(a!) out, Tensor q, Tensor k, "
+      "Tensor v, Tensor table, Tensor starts, Tensor lengths, int[] "
+      "query_lens, "
+      "int[] kv_lens, float scale) -> ()");
 }
 STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
   ops.impl("pascal_prefill_attention", TORCH_BOX(&pascal_prefill_attention));
+  ops.impl("pascal_prefill_attention_multi",
+           TORCH_BOX(&pascal_prefill_attention_multi));
 }

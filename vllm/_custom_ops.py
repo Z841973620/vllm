@@ -670,6 +670,24 @@ if hasattr(torch.ops._C, "pascal_prefill_attention"):
         return None
 
 
+if hasattr(torch.ops._C, "pascal_prefill_attention_multi"):
+
+    @register_fake("_C::pascal_prefill_attention_multi")
+    def _pascal_prefill_attention_multi_fake(
+        out: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        table: torch.Tensor,
+        starts: torch.Tensor,
+        lengths: torch.Tensor,
+        query_lens: list[int],
+        kv_lens: list[int],
+        scale: float,
+    ) -> None:
+        return None
+
+
 if hasattr(torch.ops._C, "gptq_gemm"):
 
     @register_fake("_C::gptq_gemm")

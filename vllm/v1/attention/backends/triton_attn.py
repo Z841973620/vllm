@@ -80,6 +80,9 @@ class TritonAttentionMetadata:
 
     causal: bool | torch.Tensor
 
+    # CPU bounds for eager Pascal prefill; device metadata stays authoritative.
+    pascal_prefill_metadata: tuple[tuple[int, ...], tuple[int, ...]] | None = None
+
     # Optional aot scheduling
     scheduler_metadata: torch.Tensor | None = None
     mm_prefix_range: dict[int, list[tuple[int, int]]] | None = None
@@ -184,6 +187,18 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             dtype=torch.float32,
             device=device,
         )
+        self.pascal_prefill = (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability(60)
+            and self.num_heads_q == 6
+            and self.num_heads_kv == 1
+            and self.headdim == 256
+            # Adaptive verification can exceed individual CPU query bounds.
+            and not (
+                vllm_config.speculative_config is not None
+                and vllm_config.speculative_config.enable_adaptive_verification
+            )
+        )
         self.rswa_window = model_config.rswa_window
         # R-SWA restages prefix lengths in build(), which the no-op
         # update_draft_decode_metadata() does not refresh.
@@ -204,6 +219,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         # max_model_len will cause graph capture to be extremely
         # slow, so here we set it to 1.
         attn_metadata.seq_lens.fill_(1)
+        attn_metadata.pascal_prefill_metadata = None
         return attn_metadata
 
     def build(
@@ -237,6 +253,30 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             softmax_segm_max=self.softmax_segm_max,
             softmax_segm_expsum=self.softmax_segm_expsum,
         )
+        # These tensors are already maintained on the CPU by the runner.
+        # KV bounds may overestimate async decode rows; the kernel uses the
+        # actual device lengths for masking. No device-to-host copy is needed.
+        cpu_kv = common_attn_metadata.seq_lens_cpu_upper_bound
+        cpu_starts = common_attn_metadata.query_start_loc_cpu
+        if (
+            self.pascal_prefill
+            and 2 <= num_reqs <= 8
+            and 128 <= max_query_len <= 8192
+            and num_actual_tokens <= 8192
+            and 0 < max_seq_len <= 32768
+            and cpu_kv is not None
+            and cpu_kv.device.type == cpu_starts.device.type == "cpu"
+        ):
+            offsets = cpu_starts[: num_reqs + 1].tolist()
+            q_lens = tuple(b - a for a, b in zip(offsets, offsets[1:]))
+            kv_lens = tuple(cpu_kv[:num_reqs].tolist())
+            if (
+                len(q_lens) == len(kv_lens) == num_reqs
+                and offsets[0] == 0
+                and offsets[-1] <= num_actual_tokens
+                and all(x >= 0 for x in q_lens)
+            ):
+                attn_metadata.pascal_prefill_metadata = (q_lens, kv_lens)
         if self.max_seqs_64_segments > 0 and (
             self.max_seqs_64_segments < seq_lens.shape[0]
             or self.softmax_segm_max.shape[0] < num_actual_tokens
@@ -664,6 +704,7 @@ class TritonAttentionImpl(AttentionImpl):
 
         unified_attention(
             q=query[:num_actual_tokens],
+            pascal_prefill_metadata=attn_metadata.pascal_prefill_metadata,
             k=key_cache,
             v=value_cache,
             out=output[:num_actual_tokens],

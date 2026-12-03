@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from itertools import accumulate
 from unittest.mock import patch
 
 import pytest
@@ -795,6 +796,104 @@ def test_pascal_single_request_graph_ignores_padded_kv(
 @pytest.mark.skipif(
     not current_platform.is_cuda()
     or current_platform.get_device_capability() != (6, 0),
+    reason="requires SM60 batched prefill",
+)
+@pytest.mark.parametrize("batch", [2, 4])
+def test_pascal_batched_prefill_graph_replay(batch: int) -> None:
+    """Packed requests retain separate KV pages when their lengths change on replay."""
+    with torch.device("cuda"):
+        set_random_seed(63)
+        page, dim = 800, 256
+        queries = [1025, 255, 5, 7][:batch]
+        kv = [1602, 2401, 149, 2311][:batch]
+        capacity = sum(queries)
+        q = torch.randn(capacity, 6, dim + 1, dtype=torch.float16)[..., 1:]
+        out_storage = torch.full((capacity, 6, dim + 2), 17, dtype=torch.float16)
+        out = out_storage[..., 1:-1]
+        # Row stride 5 for four logical pages; K and V share interleaved storage.
+        table = torch.empty(batch, 5, dtype=torch.int32)[:, 1:]
+        table.copy_(torch.randperm(batch * 4).view(batch, 4))
+        cache = torch.randn(batch * 4, page, 1, 2 * dim, dtype=torch.float16)
+        k, v = cache.split(dim, dim=-1)
+        for i in range(batch):
+            v[table[i].long()] += i * 2  # A wrong sequence has a distinct value range.
+        original = cache.clone()
+        starts = torch.tensor([0, *accumulate(queries)], dtype=torch.int32)
+        lengths = torch.tensor(kv, dtype=torch.int32)
+        kwargs = dict(
+            q=q,
+            k=k,
+            v=v,
+            out=out,
+            cu_seqlens_q=starts,
+            max_seqlen_q=1025,
+            seqused_k=lengths,
+            max_seqlen_k=2401,
+            softmax_scale=dim**-0.5,
+            causal=True,
+            window_size=(-1, -1),
+            block_table=table,
+            softcap=0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+        )
+        metadata = (tuple(queries), tuple(kv))
+        op = torch.ops._C.pascal_prefill_attention_multi
+        inputs = (out, q, k, v, table, starts, lengths)
+        with patch.object(
+            torch.ops._C, "pascal_prefill_attention_multi", wraps=op
+        ) as traced:
+            unified_attention(**kwargs, pascal_prefill_metadata=metadata)
+            traced.assert_called()
+            traced.reset_mock()
+            # Missing host bounds must use Triton. The public graph also leaves
+            # routing dynamic when device lengths change without a new host call.
+            unified_attention(**kwargs)
+            public = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(public):
+                unified_attention(**kwargs, pascal_prefill_metadata=metadata)
+            traced.assert_not_called()
+        native = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(native):
+            op(*inputs, queries, kv, dim**-0.5)
+
+        for qs, lens in (
+            (queries, kv),
+            ([1, 129, 5, 0][:batch], [1602, 2401, 19, 0][:batch]),
+            ([0, 255, 1, 7][:batch], [0, 801, 149, 1601][:batch]),
+        ):
+            table.copy_(table.roll(1, dims=1))
+            cache.copy_(original)
+            for seq, length in enumerate(lens):
+                if length % page:
+                    physical = table[seq, length // page].long()
+                    cache[physical, length % page :].fill_(float("nan"))
+            starts.copy_(torch.tensor([0, *accumulate(qs)], dtype=torch.int32))
+            lengths.copy_(torch.tensor(lens, dtype=torch.int32))
+            ref = ref_paged_attn(
+                q.float(), k.float(), v.float(), qs, lens, table, dim**-0.5
+            )
+            for graph in (native, public):
+                out_storage.fill_(17)
+                graph.replay()
+                torch.testing.assert_close(
+                    out[: sum(qs)].float(), ref, atol=8e-4, rtol=0.003
+                )
+                assert (out[sum(qs) :] == 17).all()
+                assert (out_storage[..., (0, -1)] == 17).all()
+
+        with pytest.raises(
+            RuntimeError, match="invalid Pascal prefill sequence bounds"
+        ):
+            op(*inputs, queries[:-1], kv, dim**-0.5)
+        with pytest.raises(RuntimeError, match="invalid Pascal prefill paged metadata"):
+            op(*inputs, queries, [3201] * batch, dim**-0.5)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or current_platform.get_device_capability() != (6, 0),
     reason="requires the SM60 prefill operator",
 )
 def test_pascal_prefill_operator_metadata() -> None:
@@ -811,13 +910,26 @@ def test_pascal_prefill_operator_metadata() -> None:
         lengths = torch.tensor([801], dtype=torch.int32)
         tensors = (out, q, k, v, table, starts, lengths)
         with FakeTensorMode() as mode:
-            assert op(*(mode.from_tensor(t) for t in tensors), 801, 0.0625) is None
-        with pytest.raises(RuntimeError, match="invalid single-request paged metadata"):
+            fake = [mode.from_tensor(t) for t in tensors]
+            assert op(*fake, 801, 0.0625) is None
+            assert (
+                torch.ops._C.pascal_prefill_attention_multi(
+                    *fake[:4],
+                    fake[4].new_empty((2, 2)),
+                    fake[5].new_empty(3),
+                    fake[6].new_empty(2),
+                    [5, 4],
+                    [801, 799],
+                    0.0625,
+                )
+                is None
+            )
+        with pytest.raises(RuntimeError, match="invalid Pascal prefill paged metadata"):
             op(out, q, k, v, table, starts, lengths.long(), 801, 0.0625)
-        with pytest.raises(RuntimeError, match="invalid single-request paged metadata"):
+        with pytest.raises(RuntimeError, match="invalid Pascal prefill paged metadata"):
             op(out, q, k, v, table, starts[:1], lengths, 801, 0.0625)
 
-        with pytest.raises(RuntimeError, match="invalid single-request paged metadata"):
+        with pytest.raises(RuntimeError, match="invalid Pascal prefill paged metadata"):
             op(out, q, k, v, table[:, :1], starts, lengths, 801, 0.0625)
 
 

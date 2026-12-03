@@ -3,7 +3,9 @@
 """Compare the GP100 tiled FP32 cuBLAS prefill operator with Pascal split-D.
 
 The default cases reproduce the single-request chunks observed with Qwen3.8-27B
-on four P100s. Each result is for a single attention layer on one TP rank.
+on four P100s. Select --batch-sizes 2 4 to exercise heterogeneous packed
+batches. Each result measures one attention layer on one TP rank; batch size
+counts sequences in that layer call, independently of HTTP concurrency.
 """
 
 import argparse
@@ -11,6 +13,7 @@ import json
 import statistics
 from collections.abc import Callable
 from functools import partial
+from itertools import accumulate
 
 import torch
 
@@ -20,6 +23,28 @@ HEADS, DIM, PAGE = 6, 256, 800
 CHUNKS = {
     4096: ((3200, 3200), (896, 4096)),
     32768: ((8000, 8000), (8000, 16000), (8000, 24000), (7200, 31200), (1568, 32768)),
+}
+
+# Each pair is (new query tokens, total valid KV tokens) for one request.
+# Reconstruct the 32K pairs from the packed scheduler steps and cache boundaries.
+MIXED_CHUNKS = {
+    4096: {
+        "synthetic-tail-cold": ((896, 4096), (3200, 3200)),
+        "synthetic-four-sequence": ((1, 4001), (4, 3204), (895, 4095), (800, 800)),
+    },
+    32768: {
+        "service-tail-cold": ((7200, 31200), (800, 800)),
+        "service-final-next": ((1568, 32768), (6400, 7200)),
+        "service-final-cold": ((1568, 32768), (6400, 6400)),
+        "service-checkpoint-cold": ((800, 31200), (7200, 7200)),
+        "service-final-warm": ((1568, 32768), (6400, 13600)),
+        "synthetic-four-sequence": (
+            (1, 32767),
+            (4, 24004),
+            (1568, 32768),
+            (6400, 7200),
+        ),
+    },
 }
 
 
@@ -56,9 +81,9 @@ def measure(run: Callable[[], None], repeats: int) -> dict[str, float]:
     }
 
 
-def check_outputs(q, k, v, table, kv_len, outputs, row_chunk):
-    """Check every query against an independent, query-chunked FP32 softmax."""
-    pages = table[0].long()
+def check_sequence(q, k, v, page_ids, kv_len, outputs, row_chunk):
+    """Check one sequence in its own bottom-right causal coordinate system."""
+    pages = page_ids[: (kv_len + PAGE - 1) // PAGE].long()
     keys = k[pages].reshape(-1, DIM)[:kv_len].float()
     values = v[pages].reshape(-1, DIM)[:kv_len].float()
     key_pos = torch.arange(kv_len, device=q.device)
@@ -92,15 +117,31 @@ def check_outputs(q, k, v, table, kv_len, outputs, row_chunk):
 
 
 @torch.inference_mode()
-def run_case(context: int, q_len: int, kv_len: int, repeats: int, row_chunk: int):
+def run_case(
+    context: int,
+    case: str,
+    sequences: tuple[tuple[int, int], ...],
+    repeats: int,
+    row_chunk: int,
+):
     device = torch.device("cuda")
-    n_pages = (kv_len + PAGE - 1) // PAGE
-    table = torch.randperm(n_pages, device=device, dtype=torch.int32).view(1, -1)
+    query_lens = [q_len for q_len, _ in sequences]
+    kv_lens = [kv_len for _, kv_len in sequences]
+    batch_size = len(sequences)
+    offsets = list(accumulate(query_lens, initial=0))
+    pages_per_seq = [(length + PAGE - 1) // PAGE for length in kv_lens]
+    n_pages = sum(pages_per_seq)
+    page_ids = torch.randperm(n_pages, device=device, dtype=torch.int32)
+    table = torch.full(
+        (batch_size, max(pages_per_seq)), -1, device=device, dtype=torch.int32
+    )
+    for row, ids in enumerate(page_ids.split(pages_per_seq)):
+        table[row, : ids.numel()] = ids
     cache = torch.randn(n_pages, PAGE, 1, 2 * DIM, dtype=torch.float16, device=device)
     k, v = cache.split(DIM, dim=-1)
-    q = torch.randn(q_len, HEADS, DIM, device=device, dtype=torch.float16)
-    starts = torch.tensor([0, q_len], device=device, dtype=torch.int32)
-    lengths = torch.tensor([kv_len], device=device, dtype=torch.int32)
+    q = torch.randn(offsets[-1], HEADS, DIM, device=device, dtype=torch.float16)
+    starts = torch.tensor(offsets, device=device, dtype=torch.int32)
+    lengths = torch.tensor(kv_lens, device=device, dtype=torch.int32)
     outputs = {name: torch.full_like(q, torch.nan) for name in ("split_d", "native")}
     # Call the prior implementation directly so enabling the new public op
     # cannot silently turn the baseline into another native run.
@@ -111,7 +152,7 @@ def run_case(context: int, q_len: int, kv_len: int, repeats: int, row_chunk: int
         v=v,
         out=outputs["split_d"],
         cu_seqlens_q=starts,
-        max_seqlen_q=q_len,
+        max_seqlen_q=max(query_lens),
         seqused_k=lengths,
         block_table=table,
         softcap=0.0,
@@ -123,10 +164,10 @@ def run_case(context: int, q_len: int, kv_len: int, repeats: int, row_chunk: int
         use_mm_prefix=False,
         max_mm_ranges=0,
         mm_prefix_clamp_sliding_window=False,
-        total_num_q_blocks=q_len // 5 + 1,
+        total_num_q_blocks=offsets[-1] // 5 + batch_size,
         BLOCK_Q=5,
         BLOCK_M=32,
-        num_seqs=1,
+        num_seqs=batch_size,
         num_query_heads=HEADS,
         num_queries_per_kv=HEADS,
         head_size=DIM,
@@ -138,34 +179,56 @@ def run_case(context: int, q_len: int, kv_len: int, repeats: int, row_chunk: int
         softmax_segm_expsum=None,
         is_sm60=True,
     )
-    native = partial(
-        torch.ops._C.pascal_prefill_attention,
-        outputs["native"],
-        q,
-        k,
-        v,
-        table,
-        starts,
-        lengths,
-        kv_len,
-        DIM**-0.5,
-    )
+    native_args = (outputs["native"], q, k, v, table, starts, lengths)
+    if batch_size == 1:
+        native = partial(
+            torch.ops._C.pascal_prefill_attention, *native_args, kv_lens[0], DIM**-0.5
+        )
+    else:
+        native = partial(
+            torch.ops._C.pascal_prefill_attention_multi,
+            *native_args,
+            query_lens,
+            kv_lens,
+            DIM**-0.5,
+        )
     results = {
         name: measure(fn, repeats)
         for name, fn in (("split_d", split_d), ("native", native))
     }
-    errors = check_outputs(q, k, v, table, kv_len, outputs, row_chunk)
+    errors = []
+    for seq, (begin, end) in enumerate(zip(offsets, offsets[1:])):
+        errors.append(
+            check_sequence(
+                q[begin:end],
+                k,
+                v,
+                table[seq],
+                kv_lens[seq],
+                {name: out[begin:end] for name, out in outputs.items()},
+                row_chunk,
+            )
+        )
     for name, metrics in results.items():
         print(
             json.dumps(
                 {
                     "prompt_tokens": context,
-                    "query_tokens": q_len,
-                    "kv_tokens": kv_len,
+                    "case": case,
+                    "batch_size": batch_size,
+                    "query_tokens": offsets[-1],
+                    "kv_tokens": max(kv_lens),
+                    "query_lens": query_lens,
+                    "kv_lens": kv_lens,
                     "implementation": name,
                     "repeats": repeats,
                     **metrics,
-                    **errors[name],
+                    # Report the worst sequence so a short row cannot be hidden.
+                    "max_abs_error": max(err[name]["max_abs_error"] for err in errors),
+                    "relative_l2_error": max(
+                        err[name]["relative_l2_error"] for err in errors
+                    ),
+                    "errors_by_sequence": [err[name] for err in errors],
                 }
             ),
             flush=True,
@@ -176,6 +239,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--contexts", type=int, choices=tuple(CHUNKS), nargs="+", default=list(CHUNKS)
+    )
+    parser.add_argument(
+        "--batch-sizes",
+        type=int,
+        choices=(1, 2, 4),
+        nargs="+",
+        default=[1],
+        help="Sequences packed in one layer call (default: single-sequence controls).",
     )
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--reference-query-chunk", type=int, default=32)
@@ -189,11 +260,27 @@ def main():
         parser.error("requires an SM60 GPU")
     if not hasattr(torch.ops._C, "pascal_prefill_attention"):
         parser.error("requires a vLLM build with the Pascal prefill operator")
+    if any(size > 1 for size in args.batch_sizes) and not hasattr(
+        torch.ops._C, "pascal_prefill_attention_multi"
+    ):
+        parser.error("multi-sequence cases require the Pascal multi-sequence operator")
     torch.manual_seed(192)
     torch.set_float32_matmul_precision("highest")
     for context in args.contexts:
-        for q_len, kv_len in CHUNKS[context]:
-            run_case(context, q_len, kv_len, args.repeats, args.reference_query_chunk)
+        if 1 in args.batch_sizes:
+            for q_len, kv_len in CHUNKS[context]:
+                run_case(
+                    context,
+                    "single",
+                    ((q_len, kv_len),),
+                    args.repeats,
+                    args.reference_query_chunk,
+                )
+        for label, sequences in MIXED_CHUNKS[context].items():
+            if len(sequences) in args.batch_sizes:
+                run_case(
+                    context, label, sequences, args.repeats, args.reference_query_chunk
+                )
 
 
 if __name__ == "__main__":
