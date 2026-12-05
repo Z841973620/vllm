@@ -15,6 +15,7 @@ from vllm.third_party.flash_linear_attention.ops import (
     fused_sigmoid_gating_delta_rule_update,
 )
 from vllm.third_party.flash_linear_attention.ops.fused_gdn_prefill_post_conv import (
+    fused_post_conv_gating,
     fused_post_conv_prep,
 )
 from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
@@ -265,9 +266,59 @@ def test_fused_post_conv_l0():
             torch.bfloat16,
             id="ratio4-tp4-max-fp32",
         ),
+        # More requests leave fewer idle SMs, so the CUDA kernel splits V less.
+        pytest.param(
+            2, 1, (9, 9, 4, 2), torch.float32, torch.bfloat16, id="ratio2-4reqs"
+        ),
+        pytest.param(
+            2,
+            1,
+            (9,) * 14 + (3, 0),
+            torch.bfloat16,
+            torch.float32,
+            id="ratio2-16reqs-ragged",
+        ),
+        # Enough requests for no V split: 16-bit state runs the separate kernel.
+        pytest.param(
+            3,
+            1,
+            (9,) + (4,) * 6 + (2, 0),
+            torch.float16,
+            torch.bfloat16,
+            id="ratio3-9reqs-fp16",
+        ),
+        # Largest window. One request splits V on SM90+, 16 requests do not.
+        pytest.param(2, 4, (16,), torch.float32, torch.bfloat16, id="tp4-t16-fp32"),
+        pytest.param(4, 4, (16, 9), torch.float16, torch.float32, id="tp4-t16-fp16"),
+        pytest.param(
+            2,
+            1,
+            (16,) * 13 + (9, 3, 0),
+            torch.float32,
+            torch.float32,
+            id="16reqs-t16-fp32",
+        ),
+        pytest.param(
+            2,
+            1,
+            (16,) * 13 + (9, 3, 0),
+            torch.bfloat16,
+            torch.bfloat16,
+            id="16reqs-t16-bf16",
+        ),
+        # >= 3 waves: exercises the 16-bit L2 prefetch path.
+        pytest.param(
+            2,
+            1,
+            (4,) * 64,
+            torch.bfloat16,
+            torch.bfloat16,
+            id="ratio2-64reqs-bf16",
+        ),
     ],
 )
 @pytest.mark.parametrize("output_gate_activation", ["silu", "sigmoid"])
+@pytest.mark.parametrize("enable_pdl", [False, True])
 @torch.inference_mode()
 def test_fused_gdn_decode_post_conv_mtp_head_ratios(
     head_ratio: int,
@@ -276,6 +327,7 @@ def test_fused_gdn_decode_post_conv_mtp_head_ratios(
     state_dtype: torch.dtype,
     norm_dtype: torch.dtype,
     output_gate_activation: str,
+    enable_pdl: bool,
 ) -> None:
     if torch.cuda.get_device_capability() < (8, 0):
         pytest.skip("fused GDN decode MTP requires compute capability 8.0+")
@@ -377,6 +429,7 @@ def test_fused_gdn_decode_post_conv_mtp_head_ratios(
             scale=scale,
             norm_eps=eps,
             output_gate_activation=output_gate_activation,
+            enable_pdl=enable_pdl,
         )
 
         output_error = (actual.float() - expected.float()).norm()
@@ -387,3 +440,83 @@ def test_fused_gdn_decode_post_conv_mtp_head_ratios(
         )
 
     torch.testing.assert_close(state_actual, state_ref, atol=3e-2, rtol=3e-2)
+
+
+@torch.inference_mode()
+def test_fused_post_conv_prep_strided_ba_bitwise() -> None:
+    """Packed b/a chunk views (row stride 2*HV) must match contiguous inputs
+    bitwise."""
+    torch.manual_seed(0)
+    dtype = torch.bfloat16
+    device = "cuda"
+    num_tokens = 33
+    H, HV, K, V = 2, 4, 128, 128
+    qkv_dim = 2 * H * K + HV * V
+
+    conv_output = torch.randn(num_tokens, qkv_dim, dtype=dtype, device=device)
+    ba = torch.randn(num_tokens, 2 * HV, dtype=dtype, device=device)
+    b_view, a_view = ba.chunk(2, dim=-1)
+    A_log = torch.randn(HV, dtype=torch.float32, device=device)
+    dt_bias = torch.randn(HV, dtype=torch.float32, device=device)
+
+    ref = fused_post_conv_prep(
+        conv_output=conv_output,
+        a=a_view.contiguous(),
+        b=b_view.contiguous(),
+        A_log=A_log,
+        dt_bias=dt_bias,
+        num_k_heads=H,
+        head_k_dim=K,
+        head_v_dim=V,
+        apply_l2norm=True,
+        output_g_exp=False,
+    )
+    got = fused_post_conv_prep(
+        conv_output=conv_output,
+        a=a_view,
+        b=b_view,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        num_k_heads=H,
+        head_k_dim=K,
+        head_v_dim=V,
+        apply_l2norm=True,
+        output_g_exp=False,
+    )
+    for r, g in zip(ref, got, strict=True):
+        torch.testing.assert_close(g, r, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("beta_scale", [1.0, 2.0])
+def test_fused_post_conv_gating_matches_prep_bitwise(beta_scale: float) -> None:
+    """The gating-only kernel, used by prefill kernels that read q/k/v from
+    the conv output, must give the g and beta of `fused_post_conv_prep`."""
+    torch.manual_seed(0)
+    device = "cuda"
+    num_tokens = 200
+    H, HV, K, V = 2, 6, 128, 128
+
+    conv_output = torch.randn(
+        num_tokens, 2 * H * K + HV * V, dtype=torch.bfloat16, device=device
+    )
+    ba = torch.randn(num_tokens, 2 * HV, dtype=torch.bfloat16, device=device)
+    b, a = ba.chunk(2, dim=-1)
+    A_log = torch.randn(HV, dtype=torch.float32, device=device)
+    dt_bias = torch.randn(HV, dtype=torch.float32, device=device)
+
+    *_, g_ref, beta_ref = fused_post_conv_prep(
+        conv_output=conv_output,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        num_k_heads=H,
+        head_k_dim=K,
+        head_v_dim=V,
+        beta_scale=beta_scale,
+    )
+    g, beta = fused_post_conv_gating(a, b, A_log, dt_bias, beta_scale=beta_scale)
+
+    torch.testing.assert_close(g, g_ref, rtol=0, atol=0)
+    torch.testing.assert_close(beta, beta_ref, rtol=0, atol=0)

@@ -111,6 +111,13 @@ def _reference(weight, scale_inv, ids) -> torch.Tensor:
             [0, 1, 2, 3],
         ),
         ("Qwen4ExpForConditionalGeneration", {}, None, [0, 1]),
+        ("Qwen4MoeForConditionalGeneration", {}, None, [0, 1]),
+        (
+            "Qwen4MoeForConditionalGeneration",
+            {"embedding_across_dp": True},
+            None,
+            [0, 1, 2, 3],
+        ),
     ],
 )
 def test_engram_group_creation_honors_model_and_options(

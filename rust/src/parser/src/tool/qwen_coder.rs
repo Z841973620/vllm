@@ -90,12 +90,22 @@ pub struct Qwen3CoderToolParser {
     emitted_tool_count: usize,
     tool_parameters: ToolSchemas,
     config: QwenCoderConfig,
+    preserve_special_tokens: bool,
 }
 
 impl Qwen3CoderToolParser {
     /// Create a Qwen Coder tool parser.
     fn new(tools: &[Tool]) -> Self {
         Self::with_config(tools, QWEN_CODER_CONFIG)
+    }
+
+    /// Create a parser for checkpoints whose tool wrappers are special tokens,
+    /// such as Qwen4. The wrappers must survive decoding to reach this parser.
+    pub fn new_with_special_tokens(tools: &[Tool]) -> Self {
+        Self {
+            preserve_special_tokens: true,
+            ..Self::new(tools)
+        }
     }
 
     /// Create a parser for a model that reuses the Qwen Coder grammar with a
@@ -107,6 +117,7 @@ impl Qwen3CoderToolParser {
             emitted_tool_count: 0,
             tool_parameters: ToolSchemas::from_tools(tools),
             config,
+            preserve_special_tokens: false,
         }
     }
 
@@ -146,6 +157,10 @@ impl Qwen3CoderToolParser {
 }
 
 impl ToolParser for Qwen3CoderToolParser {
+    fn preserve_special_tokens(&self) -> bool {
+        self.preserve_special_tokens
+    }
+
     fn create(tools: &[Tool]) -> Result<Box<dyn ToolParser>>
     where
         Self: Sized + 'static,

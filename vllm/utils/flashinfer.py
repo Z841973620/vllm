@@ -703,10 +703,9 @@ def supports_trtllm_attention(is_prefill: bool = False) -> bool:
     # tcgen05 kernels, but FlashInfer's packaged TRTLLM FMHA cubins do not
     # contain code loadable on Thor (SM101 before CUDA 13, SM110 since
     # CUDA 13). Use FlashInfer native attention on Thor instead.
-    if (
-        current_platform.is_device_capability(101)
-        or current_platform.is_device_capability(110)
-    ):
+    if current_platform.is_device_capability(
+        101
+    ) or current_platform.is_device_capability(110):
         return False
 
     # Requires NVIDIA artifactory to be accessible to download cubins
@@ -1368,3 +1367,31 @@ __all__ = [
     "has_flashinfer_jit_cache_wheels",
     "warn_if_flashinfer_kernels_missing",
 ]
+
+
+@functools.cache
+def has_flashinfer_topk_varlen_gvr2() -> bool:
+    """Return `True` if FlashInfer ships the `gvr_2` varlen top-k backend
+    (self-sampling GVR V2, `flashinfer.top_k_varlen(backend="gvr_2")`).
+
+    Feature-detected on the production entry `run_varlen` (FlashInfer >=
+    0.7.2: per-row `kv_lens`, a capture-stable `max_seq_len` and the
+    hint-free `top_k`) and the band-aware `warmup_varlen` (`row_stride`)
+    that the dispatcher calls.
+    """
+    if not has_flashinfer():
+        return False
+    try:
+        import inspect
+
+        from flashinfer.topk_varlen.kernels import gvr2_topk_host
+
+        run_params = inspect.signature(gvr2_topk_host.run_varlen).parameters
+        warmup_params = inspect.signature(gvr2_topk_host.warmup_varlen).parameters
+    except Exception:
+        # The module imports the CuTe DSL; anything it raises means unusable.
+        return False
+    return {"kv_lens", "max_seq_len", "top_k"} <= set(run_params) and {
+        "num_rows_list",
+        "row_stride",
+    } <= set(warmup_params)

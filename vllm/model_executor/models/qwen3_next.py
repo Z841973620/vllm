@@ -166,12 +166,15 @@ class Qwen3NextSparseMoeBlock(nn.Module):
                 quant_config,
                 f"{prefix}.shared_expert.down_proj",
             )
-            self.replicate_shared_expert = _should_replicate_misaligned_shared_expert(
+            replicate_misaligned = _should_replicate_misaligned_shared_expert(
                 config.shared_expert_intermediate_size,
                 self.tp_size,
                 shared_expert_group_size,
                 parallel_config.enable_expert_parallel,
                 self.is_sequence_parallel,
+            )
+            self.replicate_shared_expert = (
+                self._run_shared_expert_outside_moe(vllm_config) or replicate_misaligned
             )
         if self.tp_size > config.num_experts:
             raise ValueError(
@@ -243,6 +246,10 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             if self.shared_expert is None
             else None,
         )
+
+    def _run_shared_expert_outside_moe(self, vllm_config: VllmConfig) -> bool:
+        """Allow subclasses to execute the shared expert beside the fused MoE."""
+        return False
 
     def forward(
         self,

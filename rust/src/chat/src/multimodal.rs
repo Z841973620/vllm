@@ -68,7 +68,7 @@ pub struct MultimodalModelInfo {
 
 /// Per-modality item-count limits configured by `--limit-mm-per-prompt`.
 ///
-/// Modalities absent from the map are unlimited.
+/// Modalities absent from the map use the model default, if any, or are unlimited.
 pub type MmLimitPerPrompt = HashMap<MmModality, MmLimitSpec>;
 
 pub use vllm_engine_core_client::protocol::multimodal::MmModality;
@@ -86,7 +86,7 @@ pub enum MmLimitSpec {
     /// Configurable form:
     /// `"video": {"count": 1, "num_frames": 32}`
     Options {
-        /// Absent means unlimited, matching an absent modality.
+        /// Absent uses the model default, if any, matching an absent modality.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         count: Option<usize>,
 
@@ -99,7 +99,7 @@ pub enum MmLimitSpec {
 }
 
 impl MmLimitSpec {
-    /// The configured item count, or `None` when this modality is unlimited.
+    /// The configured item count, or `None` when the model default applies.
     pub fn count(&self) -> Option<usize> {
         match self {
             Self::Count(count) => Some(*count),
@@ -133,6 +133,18 @@ impl MultimodalModelContext {
     /// Resolve a static model processor spec for one loaded model.
     fn resolve_model_spec(&self) -> Option<&'static dyn ModelProcessorSpec> {
         static REGISTRY: LazyLock<ModelRegistry> = LazyLock::new(ModelRegistry::new);
+        // Qwen4 MoE ships Qwen4Exp's vision tower and preprocessing unchanged.
+        // Alias only the registry lookup; the processor still sees this model's
+        // original metadata, including its image/video token IDs.
+        if self.metadata().config_model_type() == Some("qwen4_moe") {
+            let mut config = self.config.clone();
+            config["model_type"] = "qwen4_exp".into();
+            return REGISTRY.lookup(&ModelMetadata {
+                model_id: &self.model_id,
+                tokenizer: &self.tokenizer,
+                config: &config,
+            });
+        }
         REGISTRY.lookup(&self.metadata())
     }
 
@@ -734,7 +746,7 @@ impl MultimodalModelInfo {
     /// Reject requests exceeding `--limit-mm-per-prompt`'s configured
     /// per-modality item count, before any fetch/decode work is spent on them.
     ///
-    /// Modalities without a configured count are unlimited.
+    /// Modalities without a configured count use the model default, if any.
     fn validate_mm_limits(&self, media_parts: &[MediaContentPart]) -> Result<()> {
         self.validate_modality_limits(media_parts.iter().filter_map(media_part_limit_modality))
     }
@@ -749,7 +761,17 @@ impl MultimodalModelInfo {
         }
 
         for (modality, count) in counts {
-            let Some(limit) = self.limit_mm_per_prompt.get(&modality).and_then(MmLimitSpec::count)
+            let Some(limit) = self
+                .limit_mm_per_prompt
+                .get(&modality)
+                .and_then(MmLimitSpec::count)
+                .or_else(|| {
+                    // Match Qwen4's Python processing default. Explicit counts,
+                    // including zero, take precedence over the serving default.
+                    (self.context.metadata().config_model_type() == Some("qwen4_moe")
+                        && modality == MmModality::Video)
+                        .then_some(32)
+                })
             else {
                 continue;
             };
@@ -1334,6 +1356,37 @@ mod tests {
             qwen3_vl_tokenizer(),
             limit_mm_per_prompt,
         )
+    }
+
+    #[test]
+    fn qwen4_alias_preserves_metadata_and_video_limit_overrides() {
+        let make_info = |limits| {
+            let mut config = qwen3_vl_config();
+            config["model_type"] = "qwen4_moe".into();
+            test_info_with_limits("qwen4_moe", config, qwen3_vl_tokenizer(), limits)
+        };
+        let info = make_info(HashMap::new());
+        assert_eq!(
+            info.context.metadata().config_model_type(),
+            Some("qwen4_moe")
+        );
+        assert!(info.image.is_some());
+        assert!(info.video.is_some());
+        assert!(info.validate_modality_limits(vec![MmModality::Video; 32]).is_ok());
+        assert!(info.validate_modality_limits(vec![MmModality::Video; 33]).is_err());
+
+        let override_info =
+            make_info(HashMap::from([(MmModality::Video, MmLimitSpec::Count(40))]));
+        assert!(override_info.validate_modality_limits(vec![MmModality::Video; 40]).is_ok());
+        assert!(override_info.validate_modality_limits(vec![MmModality::Video; 41]).is_err());
+        let options_info = make_info(HashMap::from([(
+            MmModality::Video,
+            MmLimitSpec::Options {
+                count: None,
+                extra: BTreeMap::new(),
+            },
+        )]));
+        assert!(options_info.validate_modality_limits(vec![MmModality::Video; 33]).is_err());
     }
 
     #[test]

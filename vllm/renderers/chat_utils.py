@@ -2077,6 +2077,7 @@ def _parse_chat_message_content(
     content_format: ChatTemplateContentFormat,
     interleave_strings: bool,
     mm_processor_kwargs: dict[str, Any] | None = None,
+    normalize_for_jinja: bool = True,
 ) -> list[ConversationMessage]:
     role = message["role"]
     content = message.get("content")
@@ -2123,7 +2124,7 @@ def _parse_chat_message_content(
             # However, tool_reference items must be preserved as structured
             # dicts for the chat template to expand them.
             msg_content = result_msg.get("content")
-            if isinstance(msg_content, list):
+            if normalize_for_jinja and isinstance(msg_content, list):
                 has_non_text = any(
                     isinstance(item, dict) and item.get("type") != "text"
                     for item in msg_content
@@ -2233,6 +2234,7 @@ def parse_chat_messages(
     content_format: ChatTemplateContentFormat,
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
+    normalize_for_jinja: bool = True,
 ) -> tuple[
     list[ConversationMessage],
     MultiModalDataDict | None,
@@ -2255,6 +2257,7 @@ def parse_chat_messages(
                 and model_config.multimodal_config.interleave_mm_strings
             ),
             mm_processor_kwargs=mm_processor_kwargs,
+            normalize_for_jinja=normalize_for_jinja,
         )
 
         conversation.extend(sub_messages)
@@ -2272,6 +2275,7 @@ async def parse_chat_messages_async(
     content_format: ChatTemplateContentFormat,
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
     mm_processor_kwargs: dict[str, Any] | None = None,
+    normalize_for_jinja: bool = True,
 ) -> tuple[
     list[ConversationMessage],
     MultiModalDataDict | None,
@@ -2294,6 +2298,7 @@ async def parse_chat_messages_async(
                 and model_config.multimodal_config.interleave_mm_strings
             ),
             mm_processor_kwargs=mm_processor_kwargs,
+            normalize_for_jinja=normalize_for_jinja,
         )
 
         conversation.extend(sub_messages)

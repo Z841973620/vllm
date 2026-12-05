@@ -9,6 +9,26 @@ use crate::request::ChatTool;
 
 struct FakeToolParser;
 
+#[test]
+fn qwen4_keeps_special_tool_wrappers_without_changing_qwen3() {
+    let factory = ToolParserFactory::new();
+    let mut qwen4 = factory.create(names::QWEN4, &[]).unwrap();
+    let mut qwen3 = factory.create(names::QWEN3_CODER, &[]).unwrap();
+    assert!(qwen4.preserve_special_tokens());
+    assert!(!qwen3.preserve_special_tokens());
+
+    let text =
+        "<tool_call><function=lookup><parameter=city>Paris</parameter></function></tool_call>";
+    let mut output4 = ToolParserOutput::default();
+    let mut output3 = ToolParserOutput::default();
+    qwen4.parse_into(text, &mut output4).unwrap();
+    qwen3.parse_into(text, &mut output3).unwrap();
+    assert_eq!(output4, output3);
+    assert_eq!(output4.calls().len(), 1);
+    assert_eq!(output4.calls()[0].name.as_deref(), Some("lookup"));
+    assert_eq!(qwen4.finish().unwrap(), qwen3.finish().unwrap());
+}
+
 impl ToolParser for FakeToolParser {
     fn create(_tools: &[ChatTool]) -> Result<Box<dyn ToolParser>>
     where
@@ -91,6 +111,7 @@ fn factory_distinguishes_qwen_tool_formats() {
         ("Qwen/QwQ-32B", Some(names::QWEN3_JSON)),
         ("Qwen/Qwen2.5-0.5B-Instruct", Some(names::QWEN3_JSON)),
         ("Qwen/Qwen2-1.5B-Instruct", None),
+        ("Qwen/Qwen4-35B-A3B", Some(names::QWEN4)),
     ] {
         assert_eq!(factory.resolve_name_for_model(model), expected, "{model}");
     }

@@ -43,6 +43,10 @@ fn factory_resolves_deepseek_v4() {
 fn factory_distinguishes_qwen_model_families() {
     let factory = ReasoningParserFactory::new();
     assert_eq!(
+        factory.resolve_name_for_model("Qwen/Qwen4-35B-A3B"),
+        Some(names::QWEN4)
+    );
+    assert_eq!(
         factory.resolve_name_for_model("Qwen/QwQ-32B"),
         Some(names::DEEPSEEK_R1)
     );
@@ -54,6 +58,23 @@ fn factory_distinguishes_qwen_model_families() {
         factory.resolve_name_for_model("Qwen/Qwen2.5-0.5B-Instruct"),
         None
     );
+}
+
+#[test]
+fn qwen4_reasoning_preserves_special_delimiters_and_tight_framing() {
+    let tokenizer = Arc::new(
+        TestTokenizer::new()
+            .with_special_token("<think>", 300)
+            .with_special_token("</think>", 301),
+    );
+    let mut parser = ReasoningParserFactory::new().create(names::QWEN4, tokenizer).unwrap();
+    assert!(parser.preserve_special_tokens());
+    parser.initialize(&[]).unwrap();
+    let delta = parser
+        .push(vllm_tokenizer::DecodedText::unattributed("<think>reason</think>answer"))
+        .unwrap();
+    assert_eq!(delta.reasoning.unwrap().text, "reason");
+    assert_eq!(delta.content.unwrap().text, "answer");
 }
 
 #[test]

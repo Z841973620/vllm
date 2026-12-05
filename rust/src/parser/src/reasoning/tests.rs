@@ -7,10 +7,10 @@ use vllm_tokenizer::test_utils::TestTokenizer;
 use vllm_tokenizer::{DecodedText, DynTokenizer, TokenAnchor, TokenAttribution};
 
 use super::{
-    CohereCmdReasoningParser, DeepSeekR1ReasoningParser, DelimitedReasoningParser,
-    DelimitedReasoningParserBuilder, KimiReasoningParser, MiniMaxM3ReasoningParser,
-    Qwen3ReasoningParser, ReasoningDelta, ReasoningParser, Result, SeedOssReasoningParser,
-    Step3p5ReasoningParser,
+    CohereCmdReasoningParser, DeepSeekR1ReasoningParser, DeepSeekV3ReasoningParser,
+    DelimitedReasoningParser, DelimitedReasoningParserBuilder, KimiReasoningParser,
+    MiniMaxM3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta, ReasoningParser, Result,
+    SeedOssReasoningParser, Step3p5ReasoningParser,
 };
 
 pub(crate) const THINK_START_ID: u32 = 256;
@@ -38,6 +38,18 @@ pub(crate) fn fake_tokenizer() -> TestTokenizer {
         .with_regular_token("</mm:think>", MM_THINK_END_ID)
         .with_regular_token("<seed:think>", SEED_THINK_START_ID)
         .with_regular_token("</seed:think>", SEED_THINK_END_ID)
+}
+
+#[test]
+fn deepseek_v3_preserves_special_reasoning_delimiters_only_when_needed() {
+    let create = |tokenizer: TestTokenizer| {
+        DeepSeekV3ReasoningParser::create(Arc::new(tokenizer)).unwrap()
+    };
+    let special = TestTokenizer::new()
+        .with_regular_token("<think>", 300)
+        .with_special_token("</think>", 301);
+    assert!(!create(fake_tokenizer()).preserve_special_tokens());
+    assert!(create(special).preserve_special_tokens());
 }
 
 /// Feed an unattributed text delta into a reasoning parser.

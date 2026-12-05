@@ -53,7 +53,7 @@ from vllm.models.common.ops.sequence_parallel import (
 )
 from vllm.sequence import IntermediateTensors
 
-from .hyperconnection import GatedResidual, HyperConnectionConfig
+from .hyperconnection import BlockOutput, GatedResidual, HyperConnectionConfig
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .model import (
     _EXTRA_WEIGHTS_MAPPER,
@@ -61,6 +61,7 @@ from .model import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpMixtureOfExperts,
     Qwen4ExpSparseMoeBlock,
+    get_qsa_topk_buffer_width,
     is_hc_sequence_parallel_enabled,
 )
 
@@ -126,6 +127,7 @@ def _remap_mtp_weight_name(name: str) -> str | None:
 def _make_draft_vllm_config(
     vllm_config: VllmConfig,
     mtp_start_layer_idx: int,
+    num_mtp_layers: int,
 ) -> VllmConfig:
     """Ensure that the draft model config is set in the vLLM config."""
     speculative_config = vllm_config.speculative_config
@@ -157,6 +159,15 @@ def _make_draft_vllm_config(
                 draft_quant_config,
                 "quantized_layers",
                 _remap_quantized_layers(quantized_layers, mtp_start_layer_idx),
+            )
+        if draft_quant_config.get_name() in ("quark", "compressed-tensors"):
+            draft_quant_config.apply_vllm_mapper(
+                WeightsMapper(
+                    orig_to_new_prefix={
+                        f"mtp.layers.{i}.": f"mtp.layers.{mtp_start_layer_idx + i}."
+                        for i in range(num_mtp_layers)
+                    }
+                )
             )
 
     draft_vllm_config = replace(
@@ -196,7 +207,29 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         draft_vllm_config = _make_draft_vllm_config(
             vllm_config,
             self.mtp_start_layer_idx,
+            self.num_mtp_layers,
         )
+        # Shared by the draft QSA layers; the proposer replaces the top-k buffer
+        # (here and in every draft module) with the target model's.
+        topk_indices_buffer = None
+        topk_positions_buffer = None
+        if getattr(config, "indexer_n_heads", None) is not None:
+            max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+            topk_indices_buffer = torch.empty(
+                max_tokens, get_qsa_topk_buffer_width(config), dtype=torch.int32
+            )
+            # Draft-only: the position each top-k row was selected at, kept
+            # with the rows across index-sharing steps.
+            spec_cfg = vllm_config.speculative_config
+            draft_hf_config = (
+                spec_cfg.draft_model_config.hf_config
+                if spec_cfg is not None and spec_cfg.draft_model_config is not None
+                else draft_vllm_config.model_config.hf_config
+            )
+            if getattr(draft_hf_config, "index_share_for_mtp_iteration", False):
+                topk_positions_buffer = torch.empty(max_tokens, dtype=torch.int64)
+        self.topk_indices_buffer = topk_indices_buffer
+        self.topk_positions_buffer = topk_positions_buffer
         with set_current_vllm_config(draft_vllm_config, prefix=prefix):
             # residual_linear_shared fusion: fc_embedding projects the token
             # embedding, fc_hidden (shared across HC branches) projects the
@@ -225,9 +258,12 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                     draft_vllm_config,
                     layer_type="qwen_sparse_attention",
                     prefix=f"{prefix}.layers.{self.mtp_start_layer_idx + idx}",
+                    topk_indices_buffer=topk_indices_buffer,
                 )
                 for idx in range(self.num_mtp_layers)
             )
+        for attention in self._iter_qsa_attentions():
+            attention.topk_positions_buffer = topk_positions_buffer
         self.is_fused_shared_expert_enabled = is_model_fused_shared_expert_compatible(
             self.layers,
             Qwen4ExpSparseMoeBlock,
@@ -274,12 +310,24 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             attention.indexer.skip_topk = skip
 
     def compact_topk_indices(self, row_indices: torch.Tensor) -> None:
-        """Keep each request's target-aligned step-0 sparse-index row."""
+        """Keep each request's target-aligned step-0 top-k row and its position."""
         num_rows = row_indices.numel()
-        for attention in self._iter_qsa_attentions():
-            buffer = attention.topk_indices_buffer
-            selected = buffer.index_select(0, row_indices)
-            buffer[:num_rows].copy_(selected)
+        for buffer in (self.topk_indices_buffer, self.topk_positions_buffer):
+            assert buffer is not None
+            buffer[:num_rows].copy_(buffer.index_select(0, row_indices))
+
+    def process_weights_after_loading(self) -> None:
+        buffers = (self.topk_indices_buffer, self.topk_positions_buffer)
+        if all(buffer is None or not buffer.is_meta for buffer in buffers):
+            return
+        device = next((p.device for p in self.parameters() if p.is_cuda), None)
+        if device is None:
+            return
+        for buffer in buffers:
+            if buffer is not None and buffer.is_meta:
+                torch.utils.swap_tensors(
+                    buffer, torch.empty_like(buffer, device=device)
+                )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -295,7 +343,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
         hc_count = self.hc_count
         hidden_size = self.hidden_size
-        prev_block_output: torch.Tensor | None = None
+        prev_block_output: BlockOutput | None = None
 
         if get_pp_group().is_first_rank:
             assert hidden_states is not None
@@ -429,6 +477,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
                 self.lm_head = ParallelLMHead(
                     config.vocab_size,
                     config.hidden_size,
+                    quant_config=self.quant_config,
                     prefix=maybe_prefix(prefix, "lm_head"),
                 )
         else:

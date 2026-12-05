@@ -33,6 +33,7 @@ pub mod names {
     pub const MINIMAX_M3: &str = "minimax_m3";
     pub const NEMOTRON_V3: &str = "nemotron_v3";
     pub const QWEN3: &str = "qwen3";
+    pub const QWEN4: &str = "qwen4";
     pub const SEED_OSS: &str = "seed_oss";
     pub const STEP3: &str = "step3";
     pub const STEP3P5: &str = "step3p5";
@@ -75,6 +76,7 @@ impl ReasoningParserFactory {
             .register_parser::<MiniMaxM3ReasoningParser>(names::MINIMAX_M3)
             .register_parser::<NemotronV3ReasoningParser>(names::NEMOTRON_V3)
             .register_parser::<Qwen3ReasoningParser>(names::QWEN3)
+            .register_parser::<DeepSeekV3ReasoningParser>(names::QWEN4)
             .register_parser::<SeedOssReasoningParser>(names::SEED_OSS)
             .register_parser::<Step3ReasoningParser>(names::STEP3)
             .register_parser::<Step3p5ReasoningParser>(names::STEP3P5);
@@ -87,6 +89,7 @@ impl ReasoningParserFactory {
             .register_pattern("deepseek-v3", names::DEEPSEEK_V3)
             .register_pattern("qwq", names::DEEPSEEK_R1)
             .register_pattern("mimo-v2", names::MIMO)
+            .register_pattern("qwen4", names::QWEN4)
             .register_pattern("qwen3", names::QWEN3)
             .register_pattern("glm-5", names::GLM47)
             .register_pattern("glm-4.7", names::GLM47)

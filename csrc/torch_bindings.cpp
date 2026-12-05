@@ -533,7 +533,17 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor state_indices, Tensor cu_seqlens, Tensor num_accepted_tokens, "
       "Tensor! state, Tensor output_gate, Tensor norm_weight, Tensor! out, "
       "float scale, float norm_eps=1e-5, "
-      "str output_gate_activation='silu') -> ()");
+      "str output_gate_activation='silu', bool enable_pdl=False) -> ()");
+#endif
+
+#ifdef VLLM_ENABLE_QWEN4_EXP_HC_UP_GATE_MIX
+  // Implementations are registered in csrc/qwen4_exp/hc_*.cu.
+  ops.def(
+      "qwen4_exp_hc_up_gate_mix(Tensor! out, Tensor lowrank, Tensor xn, "
+      "Tensor w_up) -> ()");
+  ops.def(
+      "qwen4_exp_hc_down_silu(Tensor! lowrank, Tensor! inj_out, Tensor xn, "
+      "Tensor w_down) -> ()");
 #endif
 
 #ifdef VLLM_ENABLE_FUSED_KDA_CHUNK

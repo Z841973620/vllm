@@ -17,6 +17,7 @@ _NGRAM_LAYER_FIELDS = {
     "DeepseekV41ForCausalLM": "engram_layer_ids",
     "Qwen4ExpForCausalLM": "ple_layer_ids",
     "Qwen4ExpForConditionalGeneration": "ple_layer_ids",
+    "Qwen4MoeForConditionalGeneration": "ple_layer_ids",
 }
 
 
@@ -38,7 +39,7 @@ class EngramConfig:
     """Store embedding weights in pinned CPU memory for UVA lookup."""
 
     host_file_gather: bool = False
-    """Serve Qwen4Exp PLE rows by reading them on the CPU from the checkpoint
+    """Serve Qwen4Exp/Qwen4 PLE rows by reading them on the CPU from the checkpoint
     files and staging them on the device each step, instead of allocating the
     table; takes precedence over `cpu_offload`."""
 
@@ -90,7 +91,7 @@ class EngramConfig:
 
             if field != "ple_layer_ids" or not current_platform.is_cuda():
                 raise ValueError(
-                    "host_file_gather requires a Qwen4Exp model on CUDA"
+                    "host_file_gather requires a Qwen4Exp or Qwen4 model on CUDA"
                 )
 
     def resolve_dp_shared_memory(self, parallel_config: "ParallelConfig") -> None:
@@ -111,9 +112,7 @@ class EngramConfig:
             if parallel_config.enable_elastic_ep:
                 raise ValueError("dp_shared_memory is not supported with elastic EP.")
         if self.host_file_gather and parallel_config.enable_elastic_ep:
-            raise ValueError(
-                "host_file_gather is not supported with elastic EP."
-            )
+            raise ValueError("host_file_gather is not supported with elastic EP.")
         if (
             self.embedding_across_dp
             and parallel_config.data_parallel_size > 1

@@ -18,6 +18,9 @@ use crate::{Result, Tokenizer};
 /// default in `TikTokenConverter`.
 const CL100K_BASE_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// Qwen BPE pattern from the checkpoint's `pretokenize_regex`.
+const QWEN_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 /// Kimi BPE pattern from `moonshotai/Kimi-K2-Instruct/tokenization_kimi.py`.
 const KIMI_PATTERN: &str = r"[\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
@@ -524,15 +527,16 @@ impl Tokenizer for TiktokenTokenizer {
 
 /// Select the BPE regex pattern for a tiktoken model based on `config.json`.
 ///
-/// Most tiktoken models use the `cl100k_base` regex. Kimi models ship a custom
-/// regex in their Python tokenizer implementation; we mirror the explicit
-/// `model_type` switch used by Dynamo instead of heuristically parsing Python
-/// source files.
+/// Most tiktoken models use the `cl100k_base` regex. Kimi and Qwen4 models ship
+/// custom regexes in their Python tokenizer implementations; we mirror the
+/// explicit `model_type` switch used by Dynamo instead of heuristically parsing
+/// Python source files.
 fn detect_bpe_pattern(config: &TiktokenModelConfig) -> &'static str {
     let model_type = config.effective_model_type();
 
     match model_type {
         Some("kimi" | "kimi_k2" | "kimi_k25" | "kimi_k3" | "deepseek_v3") => KIMI_PATTERN,
+        Some("qwen4_moe") => QWEN_PATTERN,
         _ => CL100K_BASE_PATTERN,
     }
 }
@@ -546,7 +550,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        CL100K_BASE_PATTERN, KIMI_PATTERN, TiktokenModelConfig, TiktokenTokenizer,
+        CL100K_BASE_PATTERN, KIMI_PATTERN, QWEN_PATTERN, TiktokenModelConfig, TiktokenTokenizer,
         TiktokenTokenizerConfig, detect_bpe_pattern,
     };
     use crate::Tokenizer;
@@ -819,6 +823,7 @@ mod tests {
         let kimi = config_json!({ "model_type": "kimi_k25" });
         let kimi_k3 = config_json!({ "model_type": "kimi_k3" });
         let baseten_kimi = config_json!({ "model_type": "deepseek_v3" });
+        let qwen4 = config_json!({ "model_type": "qwen4_moe" });
         let nested_kimi = config_json!({
             "model_type": "composite_wrapper",
             "text_config": { "model_type": "kimi_k2" }
@@ -833,6 +838,7 @@ mod tests {
         assert_eq!(detect_bpe_pattern(&kimi), KIMI_PATTERN);
         assert_eq!(detect_bpe_pattern(&kimi_k3), KIMI_PATTERN);
         assert_eq!(detect_bpe_pattern(&baseten_kimi), KIMI_PATTERN);
+        assert_eq!(detect_bpe_pattern(&qwen4), QWEN_PATTERN);
         assert_eq!(detect_bpe_pattern(&nested_kimi), CL100K_BASE_PATTERN);
         assert_eq!(detect_bpe_pattern(&generic), CL100K_BASE_PATTERN);
         assert_eq!(detect_bpe_pattern(&nested_generic), CL100K_BASE_PATTERN);

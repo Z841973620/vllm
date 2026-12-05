@@ -210,7 +210,10 @@ class MambaPrefillCheckpointExporter:
             checkpoint.checkpoint_offsets,
             checkpoint.state_indices,
             recurrent_rows if recurrent_rows is not None else checkpoint.state_indices,
-            token_indices if token_indices is not None else cu_seqlens,
+            # int64 like real maps, so Triton compiles one kernel for both.
+            token_indices
+            if token_indices is not None
+            else cu_seqlens.new_empty(0, dtype=torch.int64),
             raw_qkv.stride(0),
             raw_qkv.stride(1),
             conv_state.stride(0),
@@ -225,12 +228,15 @@ class MambaPrefillCheckpointExporter:
             NULL_BLOCK_ID,
             has_recurrent,
             recurrent_rows is not None,
-            token_indices is not None,
+            int(token_indices is not None),
             block_size,
         )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["has_token_map"],
+    do_not_specialize_on_alignment=["token_indices_ptr", "recurrent_rows_ptr"],
+)
 def store_cache_checkpoints_kernel(
     x_ptr,
     conv_state_ptr,
@@ -255,7 +261,7 @@ def store_cache_checkpoints_kernel(
     NULL_STATE_IDX: tl.constexpr,
     HAS_RECURRENT: tl.constexpr,
     HAS_RECURRENT_ROWS: tl.constexpr,
-    HAS_TOKEN_MAP: tl.constexpr,
+    has_token_map,
     BLOCK_SIZE: tl.constexpr,
 ):
     seq_idx = tl.program_id(0)
@@ -265,27 +271,35 @@ def store_cache_checkpoints_kernel(
         checkpoint_offsets_ptr + seq_idx * checkpoint_offset_stride
     )
     valid_checkpoint = (state_idx != NULL_STATE_IDX) & (checkpoint_offset > 0)
-    valid_conv = (
-        (cols < WIDTH * STATE_LEN) & valid_checkpoint & (checkpoint_offset >= STATE_LEN)
-    )
-    width_idx = cols // STATE_LEN
-    history_idx = cols % STATE_LEN
-    checkpoint_end = tl.load(query_start_loc_ptr + seq_idx) + checkpoint_offset
-    token_idx = checkpoint_end - STATE_LEN + history_idx
-    if HAS_TOKEN_MAP:
-        token_idx = tl.load(token_indices_ptr + token_idx, mask=valid_conv, other=0)
-    values = tl.load(
-        x_ptr + token_idx * x_stride_0 + width_idx * x_stride_1,
-        mask=valid_conv,
-    )
-    tl.store(
-        conv_state_ptr
-        + state_idx * state_stride_0
-        + width_idx * state_stride_1
-        + history_idx * state_stride_2,
-        values,
-        mask=valid_conv,
-    )
+    # Only the leading programs cover conv columns; the rest skip the window.
+    if tl.program_id(1) * BLOCK_SIZE < WIDTH * STATE_LEN:
+        valid_conv = (
+            (cols < WIDTH * STATE_LEN)
+            & valid_checkpoint
+            & (checkpoint_offset >= STATE_LEN)
+        )
+        width_idx = cols // STATE_LEN
+        history_idx = cols % STATE_LEN
+        checkpoint_end = tl.load(query_start_loc_ptr + seq_idx) + checkpoint_offset
+        token_idx = (checkpoint_end - STATE_LEN + history_idx).to(tl.int64)
+        # Runtime flag, not constexpr: warmup only runs the map case, so a
+        # constexpr compiled the no-map kernel mid-serving.
+        if has_token_map != 0:
+            token_idx = tl.load(
+                token_indices_ptr + token_idx, mask=valid_conv, other=0
+            ).to(tl.int64)
+        values = tl.load(
+            x_ptr + token_idx.to(tl.int64) * x_stride_0 + width_idx * x_stride_1,
+            mask=valid_conv,
+        )
+        tl.store(
+            conv_state_ptr
+            + state_idx * state_stride_0
+            + width_idx * state_stride_1
+            + history_idx * state_stride_2,
+            values,
+            mask=valid_conv,
+        )
 
     if HAS_RECURRENT:
         if HAS_RECURRENT_ROWS:

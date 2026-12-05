@@ -1145,7 +1145,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   endif()
   if(FUSED_GDN_DECODE_ARCHS)
     set(FUSED_GDN_DECODE_SRC
-      "csrc/gdn/fused_gdn_decode_kernel.cu")
+      "csrc/gdn/fused_gdn_decode_kernel.cu"
+      "csrc/gdn/fused_gdn_decode_16bit_kernel.cu")
     set_gencode_flags_for_srcs(
       SRCS "${FUSED_GDN_DECODE_SRC}"
       CUDA_ARCHS "${FUSED_GDN_DECODE_ARCHS}")
@@ -1172,6 +1173,23 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     list(APPEND VLLM_STABLE_EXT_SRC "${KIMI_K3_ATTN_RES_SRC}")
     message(STATUS
       "Building Kimi K3 AttnRes for archs: ${KIMI_K3_ATTN_RES_ARCHS}")
+  endif()
+
+  # tcgen05 HyperConnection kernels are specific to the SM100 family.
+  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
+    cuda_archs_loose_intersection(QWEN4_EXP_HC_ARCHS
+      "10.0f" "${CUDA_ARCHS}")
+  endif()
+  if(QWEN4_EXP_HC_ARCHS)
+    set(QWEN4_EXP_HC_SRC
+      "csrc/qwen4_exp/hc_up_gate_mix.cu"
+      "csrc/qwen4_exp/hc_down_silu.cu")
+    set_gencode_flags_for_srcs(
+      SRCS "${QWEN4_EXP_HC_SRC}"
+      CUDA_ARCHS "${QWEN4_EXP_HC_ARCHS}")
+    list(APPEND VLLM_STABLE_EXT_SRC ${QWEN4_EXP_HC_SRC})
+    message(STATUS
+      "Building Qwen4Exp HyperConnection for archs: ${QWEN4_EXP_HC_ARCHS}")
   endif()
 
   # Hadacore kernels
@@ -1252,6 +1270,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     if(FUSED_GDN_DECODE_ARCHS)
       target_compile_definitions(_C_stable_libtorch PRIVATE
         VLLM_ENABLE_FUSED_GDN_DECODE=1)
+    endif()
+    if(QWEN4_EXP_HC_ARCHS)
+      target_compile_definitions(_C_stable_libtorch PRIVATE
+        VLLM_ENABLE_QWEN4_EXP_HC_UP_GATE_MIX=1)
     endif()
     if(KIMI_K3_ATTN_RES_ARCHS)
       target_compile_definitions(_C_stable_libtorch PRIVATE

@@ -575,6 +575,35 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_parsers_keep_special_tokens_for_auto_and_explicit_selection() {
+        let auto = ParserSelection::Auto;
+        assert_eq!(auto.resolve_tool_name("Qwen/Qwen4-35B-A3B"), Some("qwen4"));
+        assert_eq!(
+            auto.resolve_reasoning_name("Qwen/Qwen4-35B-A3B"),
+            Some("qwen4")
+        );
+
+        for selection in [auto, ParserSelection::Explicit("qwen4".to_string())] {
+            let mut request = ChatRequest::for_test();
+            DefaultChatOutputProcessor::with_response_template(
+                &mut request,
+                "Qwen/Qwen4-35B-A3B",
+                Arc::new(
+                    TestTokenizer::new()
+                        .with_special_token("<think>", 256)
+                        .with_special_token("</think>", 257),
+                ),
+                &Err(HfTemplateError::Missing),
+                &selection,
+                &selection,
+                ToolStrictLevel::Auto,
+            )
+            .unwrap();
+            assert!(!request.decode_options.skip_special_tokens);
+        }
+    }
+
+    #[test]
     fn hf_requires_matching_parser_selections() {
         let error = keeps_special_tokens(
             "other-model",

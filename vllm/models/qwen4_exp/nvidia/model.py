@@ -16,6 +16,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.model_executor.layers.fused_moe.utils import (
     is_model_fused_shared_expert_compatible,
 )
+from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -79,10 +80,16 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
+from vllm.utils.torch_utils import aux_stream, current_stream
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
-from .hyperconnection import GatedResidual, HyperConnectionConfig
+from .hyperconnection import (
+    BlockOutput,
+    GatedResidual,
+    GatedSharedMoEOutput,
+    HyperConnectionConfig,
+)
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
@@ -178,6 +185,10 @@ _EXTRA_WEIGHTS_MAPPER = WeightsMapper(
 class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
     """Qwen3Next MoE with Qwen4Exp HC validation."""
 
+    # Set during super().__init__ by _run_shared_expert_outside_moe, which a
+    # fused shared expert skips.
+    defer_shared_add = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -187,12 +198,76 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         super().__init__(
             vllm_config=vllm_config, prefix=prefix, reduce_results=reduce_results
         )
+        if self.defer_shared_add:
+            assert self.shared_expert is not None
+            self._shared_stream = (
+                None if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM else aux_stream()
+            )
+            self._shared_events = (torch.cuda.Event(), torch.cuda.Event())
         if self.replicate_shared_expert and not self.is_sequence_parallel:
             # Reduce routed outputs before adding replicated shared outputs.
             # SP then slices the result to avoid summing shared outputs again via RS.
             self.experts.moe_config.skip_final_all_reduce = False
         config = vllm_config.model_config.hf_text_config
         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
+
+    def _run_shared_expert_outside_moe(self, vllm_config: VllmConfig) -> bool:
+        # TP1 only: at larger TP the MoE runner all-reduces the routed and
+        # shared partial sums together.
+        self.defer_shared_add = (
+            self.tp_size == 1
+            and self.ep_size == 1
+            and not self.is_sequence_parallel
+            and vllm_config.parallel_config.data_parallel_size == 1
+            # One event pair; the MoE runner keeps one per DBO ubatch.
+            and not vllm_config.parallel_config.use_ubatching
+            and not is_hc_sequence_parallel_enabled(vllm_config)
+            and vllm_config.model_config.hf_text_config.shared_expert_intermediate_size
+            > 0
+        )
+        return self.defer_shared_add
+
+    def _ungated_shared_expert(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        mlp = self.shared_expert
+        assert mlp is not None and mlp.expert_gate is not None
+        gate_up, _ = mlp.gate_up_proj(x)
+        out = maybe_fused_act_quant(mlp.act_fn, gate_up, mlp.down_proj)
+        out, _ = mlp.down_proj(out)
+        gate, _ = mlp.expert_gate(x)
+        return out, gate
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        already_sequence_parallel: bool = False,
+    ) -> BlockOutput:
+        if not self.defer_shared_add:
+            return super().forward(hidden_states, already_sequence_parallel)
+
+        stream = self._shared_stream
+        if hidden_states.shape[0] > envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD:
+            stream = None
+        if stream is not None:
+            main = current_stream()
+            input_ready, output_ready = self._shared_events
+            input_ready.record(main)
+            with torch.cuda.stream(stream):
+                input_ready.wait(stream)
+                shared, shared_gate = self._ungated_shared_expert(hidden_states)
+                output_ready.record(stream)
+        else:
+            shared, shared_gate = self._ungated_shared_expert(hidden_states)
+        routed = self.experts(hidden_states=hidden_states, router_logits=hidden_states)
+        if stream is not None:
+            output_ready.wait(main)
+        return GatedSharedMoEOutput(routed, shared, shared_gate)
+
+
+def get_qsa_topk_buffer_width(config: Qwen4ExpTextConfig) -> int:
+    """Compressed blocks selected per query row."""
+    return config.indexer_budget // config.indexer_compress_ratio
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
@@ -201,6 +276,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         vllm_config: VllmConfig,
         layer_type: str,
         prefix: str = "",
+        topk_indices_buffer: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
@@ -251,10 +327,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     reduce_results=not self.use_hc_sequence_parallel,
                 )
             else:
+                if topk_indices_buffer is None:
+                    raise ValueError("QSA layers require a shared top-k buffer")
                 self.self_attn = Qwen4ExpQSAAttention(
                     vllm_config=vllm_config,
                     config=config,
                     layer_id=self.layer_idx,
+                    topk_indices_buffer=topk_indices_buffer,
                     quant_config=quant_config,
                     prefix=f"{prefix}.self_attn",
                     reduce_results=not self.use_hc_sequence_parallel,
@@ -288,14 +367,14 @@ class Qwen4ExpDecoderLayer(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        prev_block_output: torch.Tensor | None,
+        prev_block_output: BlockOutput | None,
         prev_injection: torch.Tensor | None,
         positions: torch.Tensor,
         *,
         input_ids: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
         if prev_block_output is None:
             assert prev_injection is None
         attn_hc = self.attn_hyper_connection
@@ -433,6 +512,15 @@ class Qwen4ExpModel(nn.Module):
             if layer_type in _QSA_LAYER_TYPES
             and getattr(config, "indexer_n_heads", None) is not None
         )
+        self.topk_indices_buffer: torch.Tensor | None
+        if self._qsa_layer_ids:
+            self.topk_indices_buffer = torch.empty(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                get_qsa_topk_buffer_width(config),
+                dtype=torch.int32,
+            )
+        else:
+            self.topk_indices_buffer = None
         self.embed_tokens = VocabParallelEmbedding(self.vocab_size, config.hidden_size)
 
         def get_layer(prefix: str) -> Qwen4ExpDecoderLayer:
@@ -441,6 +529,7 @@ class Qwen4ExpModel(nn.Module):
                 vllm_config,
                 layer_type=config.layer_types[layer_idx],
                 prefix=prefix,
+                topk_indices_buffer=self.topk_indices_buffer,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -496,6 +585,20 @@ class Qwen4ExpModel(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def process_weights_after_loading(self) -> None:
+        buffers = (self.topk_indices_buffer, self._mtp_hidden_buffer)
+        if all(buffer is None or not buffer.is_meta for buffer in buffers):
+            return
+        # A PP stage may have no resident weights. Pinned PLE tables live on CPU.
+        device = next((p.device for p in self.parameters() if p.is_cuda), None)
+        if device is None:
+            return
+        for buffer in buffers:
+            if buffer is not None and buffer.is_meta:
+                torch.utils.swap_tensors(
+                    buffer, torch.empty_like(buffer, device=device)
+                )
 
     @staticmethod
     def _start_layer_ple_prefetch(

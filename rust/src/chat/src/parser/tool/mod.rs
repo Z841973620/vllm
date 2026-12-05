@@ -43,6 +43,7 @@ pub mod names {
     pub const QWEN3_JSON: &str = "qwen3_json";
     // An alias of `qwen3_coder` for the same XML format.
     pub const QWEN3_XML: &str = "qwen3_xml";
+    pub const QWEN4: &str = "qwen4";
     pub const SEED_OSS: &str = "seed_oss";
 }
 
@@ -88,12 +89,19 @@ impl ToolParserFactory {
             .register_parser::<Qwen3CoderToolParser>(names::QWEN3_CODER)
             .register_parser::<Qwen3CoderToolParser>(names::QWEN3_XML)
             .register_parser::<Qwen3JsonToolParser>(names::QWEN3_JSON)
+            .register_creator(
+                names::QWEN4,
+                Arc::new(|tools| {
+                    Ok(Box::new(Qwen3CoderToolParser::new_with_special_tokens(tools)))
+                }),
+            )
             .register_parser::<SeedOssToolParser>(names::SEED_OSS);
 
         factory
             .register_pattern("mistral-", names::MISTRAL)
             .register_pattern("mixtral-", names::MISTRAL)
             .register_pattern("mimo-v2", names::MIMO)
+            .register_pattern("qwen4", names::QWEN4)
             .register_pattern("qwen3-coder", names::QWEN3_CODER)
             .register_pattern("qwen3.5", names::QWEN3_CODER)
             .register_pattern("qwq", names::QWEN3_JSON)

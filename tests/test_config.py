@@ -743,6 +743,8 @@ def test_dsa_models_default_to_mrv2_and_breakable_cudagraph(
         ("Qwen4ExpForCausalLM", True, False),
         ("Qwen4ExpForConditionalGeneration", False, True),
         ("Qwen4ExpForConditionalGeneration", True, False),
+        ("Qwen4MoeForConditionalGeneration", False, True),
+        ("Qwen4MoeForConditionalGeneration", True, False),
         ("Qwen4ExpMTP", False, True),
         ("Qwen4ExpMTP", True, False),
     ],
@@ -1670,6 +1672,9 @@ def test_engram_dp_shared_memory_config_validation(
         ("Qwen4ExpForCausalLM", [1], "rocm", True),
         ("Qwen4ExpForConditionalGeneration", [1], "cuda", True),
         ("Qwen4ExpForConditionalGeneration", [1], "rocm", True),
+        ("Qwen4MoeForConditionalGeneration", [2], "cuda", True),
+        ("Qwen4MoeForConditionalGeneration", [2], "rocm", True),
+        ("Qwen4MoeForConditionalGeneration", [], "cuda", False),
         ("Qwen4ExpForCausalLM", [], "cuda", False),
         ("Qwen4ExpForCausalLM", None, "cuda", False),
         ("Qwen4ExpForCausalLM", [1], "cpu", True),
@@ -1764,11 +1769,17 @@ def test_engram_explicit_config_requires_supported_model():
 
 @pytest.mark.parametrize("target_has_ple", [False, True])
 @pytest.mark.parametrize("explicit", [False, True])
-def test_engram_draft_config_validates_target(monkeypatch, target_has_ple, explicit):
+@pytest.mark.parametrize(
+    "target_architecture",
+    ["Qwen4ExpForCausalLM", "Qwen4MoeForConditionalGeneration"],
+)
+def test_engram_draft_config_validates_target(
+    monkeypatch, target_has_ple, explicit, target_architecture
+):
     """MTP may inherit cross-DP sharding without having its own PLE layers."""
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     target = SimpleNamespace(
-        architecture="Qwen4ExpForCausalLM",
+        architecture=target_architecture,
         hf_text_config=SimpleNamespace(ple_layer_ids=[1] if target_has_ple else []),
     )
     draft = SimpleNamespace(architecture="Qwen4ExpMTP")
@@ -1805,6 +1816,20 @@ def test_engram_draft_config_validates_target(monkeypatch, target_has_ple, expli
         ),
         pytest.param(
             "Qwen4ExpForCausalLM", "ple_layer_ids", False, False, id="qwen4exp_cuda"
+        ),
+        pytest.param(
+            "Qwen4MoeForConditionalGeneration",
+            "ple_layer_ids",
+            False,
+            False,
+            id="qwen4_cuda",
+        ),
+        pytest.param(
+            "Qwen4MoeForConditionalGeneration",
+            "ple_layer_ids",
+            True,
+            True,
+            id="qwen4_rocm",
         ),
     ],
 )

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -9,9 +10,11 @@ import pytest
 import torch
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
-from vllm.config import CacheConfig, ParallelConfig
+from vllm.config import CacheConfig, ModelConfig, ParallelConfig
 from vllm.config.speculative import SpeculativeConfig
+from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.config import (
+    MODELS_CONFIG_MAP,
     Qwen3_5ForConditionalGenerationConfig,
     Qwen4ExpForConditionalGenerationConfig,
 )
@@ -48,6 +51,32 @@ def _text_config(**kwargs) -> Qwen4ExpTextConfig:
     }
     values.update(kwargs)
     return Qwen4ExpTextConfig(**values)
+
+
+def test_qwen4_moe_checkpoint_config_loads(tmp_path) -> None:
+    """Released Qwen4 configs retain their PLE fields through the HF adapter."""
+    text_config = _text_config(ple_layer_ids=[2]).to_dict()
+    config = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {**text_config, "model_type": "qwen4_moe_text"},
+        "vision_config": {"model_type": "qwen4_moe_vision"},
+    }
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config))
+
+    model_config = ModelConfig(str(tmp_path), skip_tokenizer_init=True)
+
+    assert model_config.hf_config.model_type == "qwen4_exp"
+    assert model_config.hf_text_config.num_hidden_layers == 2
+    assert model_config.hf_text_config.ple_layer_ids == [2]
+    assert model_config.architecture == "Qwen4MoeForConditionalGeneration"
+    assert model_config.tokenizer_mode == "qwen4"
+    model_cls, arch = get_model_architecture(model_config)
+    assert arch == "Qwen4MoeForConditionalGeneration"
+    qwen4_exp = import_module("vllm.models.qwen4_exp")
+    assert model_cls is qwen4_exp.Qwen4ExpForConditionalGeneration
+    assert json.loads(config_path.read_text()) == config
 
 
 def test_moe_sp_rejects_pipeline_parallel() -> None:
@@ -182,7 +211,13 @@ def test_qwen4_exp_mtp_override_sets_draft_config(
 
 
 @pytest.mark.parametrize("ple_layer_ids", [[1], []])
-def test_qwen4_exp_rejects_pipeline_parallel_only_with_ple(ple_layer_ids) -> None:
+@pytest.mark.parametrize(
+    "architecture",
+    ["Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"],
+)
+def test_qwen4_exp_rejects_pipeline_parallel_only_with_ple(
+    ple_layer_ids, architecture
+) -> None:
     """PLE needs raw input_ids, which non-first pipeline ranks never see. The
     rest of the architecture is PP-capable, so the refusal must be conditional
     -- and must land before the engine spends time loading weights."""
@@ -191,19 +226,20 @@ def test_qwen4_exp_rejects_pipeline_parallel_only_with_ple(ple_layer_ids) -> Non
             hf_text_config=_text_config(ple_layer_ids=ple_layer_ids),
             multimodal_config=None,
         ),
-        parallel_config=ParallelConfig(pipeline_parallel_size=2),
+        parallel_config=ParallelConfig(
+            pipeline_parallel_size=2, distributed_executor_backend="mp"
+        ),
         speculative_config=None,
     )
     with patch.object(
         Qwen3_5ForConditionalGenerationConfig, "verify_and_update_config"
     ):
+        model_config_cls = MODELS_CONFIG_MAP[architecture]
         if ple_layer_ids:
             with pytest.raises(NotImplementedError, match="pipeline_parallel_size=1"):
-                Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(
-                    vllm_config
-                )
+                model_config_cls.verify_and_update_config(vllm_config)
         else:
-            Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(vllm_config)
+            model_config_cls.verify_and_update_config(vllm_config)
 
 
 def test_qwen4_exp_model_state_prepares_ngram_context() -> None:

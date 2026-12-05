@@ -152,6 +152,10 @@ _REASONING_PARSERS_TO_REGISTER = {
         "muse_glimmer_reasoning_parser",
         "MuseGlimmerReasoningParser",
     ),
+    "qwen4": (
+        "qwen4_engine_reasoning_parser",
+        "Qwen4ParserReasoningAdapter",
+    ),
     "qwen3": (
         "qwen3_engine_reasoning_parser",
         "Qwen3ParserReasoningAdapter",

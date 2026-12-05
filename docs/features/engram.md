@@ -22,6 +22,7 @@ Engram layers are declared by the checkpoint, not chosen at serve time:
 | --- | --- | --- |
 | `DeepseekV41ForCausalLM` | `engram_layer_ids` | e.g. `deepseek-ai/DeepSeek-V4.1-Flash` |
 | `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration` | `ple_layer_ids` | same mechanism, called PLE |
+| `Qwen4MoeForConditionalGeneration` | `ple_layer_ids` | same PLE storage and offload settings as Qwen4Exp |
 
 Passing `--engram-config` for a model without n-gram embedding layers fails at
 startup, as does running on a non-CUDA-alike platform.
@@ -96,11 +97,11 @@ vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
 CPU offload requires a GPU with UVA support;
 vLLM fails fast when it is unavailable.
 
-## Host file gather (Qwen4Exp)
+## Host file gather (Qwen4Exp / Qwen4)
 
-`host_file_gather` serves Qwen4Exp PLE rows by reading them from the
+`host_file_gather` serves Qwen4Exp and Qwen4 PLE rows by reading them from the
 safetensors shard files instead of allocating the table. Set
-`--engram-config '{"host_file_gather": true}'`. It applies only to Qwen4Exp
+`--engram-config '{"host_file_gather": true}'`. It applies to these PLE models
 and takes precedence over `cpu_offload`.
 
 Rows stay in the checkpoint dtype: an FP8 table stays FP8 and is dequantized
