@@ -1,0 +1,39 @@
+--- a/cmake/utils.cmake
++++ b/cmake/utils.cmake
+@@ -296,6 +296,8 @@
+ #   cuda_archs_loose_intersection(OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_ARCHS)
+ #   OUT_CUDA_ARCHS="8.0+PTX"
+ #
++# Preserve the parent vLLM exact-SASS matcher instead of redefining it.
++if(NOT VLLM_USE_CUDA_ARCH_SPECIFIC OR NOT COMMAND cuda_archs_loose_intersection)
+ function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_ARCHS)
+   set(_SRC_CUDA_ARCHS "${SRC_CUDA_ARCHS}")
+   set(_TGT_CUDA_ARCHS ${TGT_CUDA_ARCHS})
+@@ -376,6 +378,7 @@
+   
+   set(${OUT_CUDA_ARCHS} ${_CUDA_ARCHS} PARENT_SCOPE)
+ endfunction()
++endif()
+ 
+ #
+ # Define a target named `GPU_MOD_NAME` for a single extension. The
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -27,6 +27,17 @@
+     list(APPEND CUDA_SUPPORTED_ARCHS "10.0" "11.0" "12.0")
+ elseif(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8)
+     list(APPEND CUDA_SUPPORTED_ARCHS "10.0" "10.1" "12.0")
++endif()
++
++# Preserve explicitly requested minor targets in exact-SASS builds.
++if(VLLM_USE_CUDA_ARCH_SPECIFIC)
++    list(APPEND CUDA_SUPPORTED_ARCHS "8.7")
++    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
++        list(APPEND CUDA_SUPPORTED_ARCHS "10.3" "12.1")
++    endif()
++    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.4)
++        list(APPEND CUDA_SUPPORTED_ARCHS "10.7")
++    endif()
+ endif()
+ 
+ # Supported AMD GPU architectures.

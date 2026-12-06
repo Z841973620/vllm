@@ -582,7 +582,9 @@ function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_AR
       string(REGEX REPLACE "[af]$" "" _base "${_arch}")
       if ("${_base}" IN_LIST _SRC_CUDA_ARCHS)
         list(REMOVE_ITEM _TGT_CUDA_ARCHS "${_arch}")
-        list(REMOVE_ITEM _SRC_CUDA_ARCHS "${_base}")
+        if(NOT VLLM_USE_CUDA_ARCH_SPECIFIC)
+          list(REMOVE_ITEM _SRC_CUDA_ARCHS "${_base}")
+        endif()
         list(APPEND _CUDA_ARCHS "${_arch}")
       endif()
     endif()
@@ -613,7 +615,11 @@ function(cuda_archs_loose_intersection OUT_CUDA_ARCHS SRC_CUDA_ARCHS TGT_CUDA_AR
 
     # If we found a matching _TMP_ARCH, append it to _CUDA_ARCHS
     if (_TMP_ARCH)
-      list(APPEND _CUDA_ARCHS "${_TMP_ARCH}")
+      if(VLLM_USE_CUDA_ARCH_SPECIFIC)
+        list(APPEND _CUDA_ARCHS "${_ARCH}")
+      else()
+        list(APPEND _CUDA_ARCHS "${_TMP_ARCH}")
+      endif()
     endif()
   endforeach()
 

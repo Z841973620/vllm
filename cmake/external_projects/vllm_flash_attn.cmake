@@ -53,9 +53,29 @@ install(CODE "set(CMAKE_INSTALL_LOCAL_ONLY FALSE)" ALL_COMPONENTS)
 install(CODE "set(OLD_CMAKE_INSTALL_PREFIX \"\${CMAKE_INSTALL_PREFIX}\")" ALL_COMPONENTS)
 install(CODE "set(CMAKE_INSTALL_PREFIX \"\${CMAKE_INSTALL_PREFIX}/vllm/\")" ALL_COMPONENTS)
 
-# Fetch the vllm-flash-attn library
-FetchContent_MakeAvailable(vllm-flash-attn)
+# Patch before add_subdirectory: flash-attn's bundled utilities would otherwise
+# replace vLLM's exact-SASS architecture matcher while configuring its kernels.
+FetchContent_GetProperties(vllm-flash-attn)
+if(NOT vllm-flash-attn_POPULATED)
+  FetchContent_Populate(vllm-flash-attn)
+endif()
+vllm_apply_external_patch(
+  "${vllm-flash-attn_SOURCE_DIR}"
+  "${CMAKE_SOURCE_DIR}/cmake/patches/flash_attn_exact_archs.patch")
+add_subdirectory("${vllm-flash-attn_SOURCE_DIR}" "${vllm-flash-attn_BINARY_DIR}")
 message(STATUS "vllm-flash-attn is available at ${vllm-flash-attn_SOURCE_DIR}")
+
+# FA2 instantiates every kernel for every target, and its host stubs are
+# reached from .eh_frame through 32-bit PC-relative relocations. The
+# uncompressed fatbins of ten exact-SASS targets push the image past the
+# 2 GiB those relocations span (aarch64 fails to link with "R_AARCH64_PREL32
+# out of range"), so the FA2 fatbins are compressed. The SASS and its target
+# list are unchanged; only the fatbin container differs.
+if(VLLM_USE_CUDA_ARCH_SPECIFIC AND TARGET _vllm_fa2_C)
+  target_compile_options(_vllm_fa2_C PRIVATE
+    "$<$<COMPILE_LANGUAGE:CUDA>:-Xfatbin>"
+    "$<$<COMPILE_LANGUAGE:CUDA>:-compress-all>")
+endif()
 
 # Restore the install prefix after FA's install rules
 install(CODE "set(CMAKE_INSTALL_PREFIX \"\${OLD_CMAKE_INSTALL_PREFIX}\")" ALL_COMPONENTS)
