@@ -108,6 +108,10 @@ class Qwen4ExpPLEEmbedding(PLEVocabParallelEmbedding, ABC):
         """Allocate storage for the complete embedding weight."""
         raise NotImplementedError
 
+    def lookup_device(self) -> torch.device:
+        """The device the lookup kernels read the table from."""
+        return self.weight.device
+
     def dequantize(
         self,
         embeddings: torch.Tensor,
@@ -464,10 +468,10 @@ class Qwen4ExpPLENvFp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         bind = getattr(layer, "bind_file_shards", None)
         if bind is not None:
             bind()
-        # The gather kernel dereferences weight_scale_2 directly; make sure
-        # it lives on the GPU next to the staging buffer.
+        # The lookup kernels dereference weight_scale_2 directly; make sure
+        # it lives on the device each table is looked up from.
         layer.weight_scale_2.data = layer.weight_scale_2.data.to(
-            device=layer._staging.device
+            device=layer.lookup_device()
         ).contiguous()
 
     def lookup_dtype(self, layer: nn.Module) -> torch.dtype:
@@ -693,6 +697,10 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             device="cpu",
             pin_memory=True,
         )
+
+    def lookup_device(self) -> torch.device:
+        """A pinned table is read through its accelerator view."""
+        return self._uva_weight.device
 
     def _lookup(
         self,

@@ -175,6 +175,10 @@ class Qwen4ExpPLEFileGatherEmbedding(Qwen4ExpPLEEmbedding):
         """Allocate no rows; they stay in the checkpoint files."""
         return torch.empty(0, embedding_dim, dtype=dtype)
 
+    def lookup_device(self) -> torch.device:
+        """The rows are read from the staging buffer, not from the table."""
+        return self._staging.device
+
     def accept_checkpoint_shard(
         self,
         shard_index: int,
