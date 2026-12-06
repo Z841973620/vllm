@@ -354,7 +354,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
         static_context[self.layer_name] = self
 
-    def process_weights_after_loading(self) -> None:
+    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+        del act_dtype
         self._k_scale_float = self._k_scale.item()
         self._v_scale_float = self._v_scale.item()
 
