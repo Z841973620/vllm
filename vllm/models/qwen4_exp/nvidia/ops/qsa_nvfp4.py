@@ -57,6 +57,27 @@ def validate_qsa_nvfp4_runtime() -> None:
         raise RuntimeError(requirement) from e
 
 
+def qsa_nvfp4_paged_backend(capability: tuple[int, int] | None) -> str | None:
+    """The FlashInfer backend that serves an NVFP4 QSA paged call on ``capability``.
+
+    The default kernel runs on SM89 and SM90. The further capabilities the
+    experimental Cake package exports a library for (SM120 and SM121), each by
+    its exact capability, run ``"cake"``. None where neither does.
+    """
+    if capability is None:
+        return None
+    if capability[0] in (8, 9):
+        return "default"
+    from importlib import import_module
+
+    try:
+        cake_jit = import_module("flashinfer.experimental.cake_qsa_nvfp4.cake_jit")
+        arch = cake_jit.arch_for_capability(capability)
+    except (ImportError, AttributeError):
+        return None
+    return "cake" if arch is not None else None
+
+
 @triton.jit
 def _store_qat_row(dst, x, HEAD_DIM: tl.constexpr):
     groups = tl.reshape(x, (HEAD_DIM // 16, 16))
@@ -406,8 +427,11 @@ def qsa_nvfp4_paged_attention(
     is_prefill: bool,
     out: torch.Tensor,
     gate: torch.Tensor,
+    *,
+    backend: str = "default",
 ) -> None:
-    """NVFP4 QSA paged attention via FlashInfer's default backend (SM89-90)."""
+    """NVFP4 QSA paged attention through FlashInfer: its default backend (SM89-90)
+    or the Cake backend it exports a library for (SM12x)."""
     from flashinfer.sparse import qsa_sparse_paged_attention
 
     from ..qsa_hisparse import expand_qsa_block_indices
@@ -439,7 +463,7 @@ def qsa_nvfp4_paged_attention(
         output_gate=gate.reshape_as(q).contiguous(),
         k_sf=k[..., data_dim:].view(torch.float8_e4m3fn),
         v_sf=v[..., data_dim:].view(torch.float8_e4m3fn),
-        backend="default",
+        backend=backend,
     )
 
 
@@ -593,6 +617,7 @@ __all__ = [
     "build_qsa_nvfp4_primts_metadata",
     "qsa_nvfp4_max_workspace_size",
     "qsa_nvfp4_paged_attention",
+    "qsa_nvfp4_paged_backend",
     "qsa_nvfp4_primts_attention",
     "qsa_nvfp4_workspace_size",
     "qsa_store_nvfp4_cache",

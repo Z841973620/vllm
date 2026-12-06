@@ -78,6 +78,7 @@ from .ops.qsa_nvfp4 import (
     build_qsa_nvfp4_primts_metadata,
     qsa_nvfp4_max_workspace_size,
     qsa_nvfp4_paged_attention,
+    qsa_nvfp4_paged_backend,
     qsa_nvfp4_primts_attention,
     qsa_store_nvfp4_cache,
     validate_qsa_nvfp4_runtime,
@@ -291,7 +292,8 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         if self.is_nvfp4 and cm.num_actual_tokens:
             spec = cast(AttentionSpec, self.kv_cache_spec)
             is_prefill = cm.max_query_len > self.max_decode_query_len
-            # SM100 runs PrimTS; SM89-90 use FlashInfer's default paged kernel.
+            # SM100 (Thor included) runs PrimTS; SM89-90 use FlashInfer's default
+            # paged kernel and SM12x its Cake backend.
             if not current_platform.is_device_capability_family(100):
                 return metadata
             metadata.nvfp4_primts = build_qsa_nvfp4_primts_metadata(
@@ -428,11 +430,17 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSANvidiaMetadata]):
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.is_nvfp4 = kv_cache_dtype == "nvfp4"
+        # FlashInfer's backend of the paged route, for the devices that take it.
+        self.nvfp4_paged_backend: str | None = None
         if self.is_nvfp4:
             if head_size != 256:
                 raise NotImplementedError("QSA NVFP4 requires head_dim=256")
             cap = current_platform.get_device_capability()
-            if cap is None or cap < (8, 9) or cap.major not in (8, 9, 10):
+            # SM100 (Thor included) runs PrimTS. Any other device needs one of
+            # FlashInfer's paged backends for its exact capability.
+            primts = current_platform.is_device_capability_family(100)
+            self.nvfp4_paged_backend = None if primts else qsa_nvfp4_paged_backend(cap)
+            if cap is None or cap < (8, 9) or not (primts or self.nvfp4_paged_backend):
                 raise NotImplementedError(f"QSA NVFP4 is not supported on {cap}")
             validate_qsa_nvfp4_runtime()
         self.cache_head_size = (
@@ -555,6 +563,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSANvidiaMetadata]):
                 use_prefill_config,
                 out,
                 output_gate,
+                backend=self.nvfp4_paged_backend or "default",
             )
             return output
         if self.index_group is None:

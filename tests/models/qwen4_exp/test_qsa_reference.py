@@ -49,9 +49,11 @@ requires_sm89 = pytest.mark.skipif(
     not current_platform.has_device_capability(89),
     reason="NVFP4 scales need SM89+",
 )
+# Thor (11, 0) is of the logical SM100 family: FlashInfer's PrimTS decode lists it.
 requires_primts_nvfp4 = pytest.mark.skipif(
-    current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
-    reason="PrimTS NVFP4 requires SM100, SM103, or SM107",
+    current_platform.get_device_capability()
+    not in ((10, 0), (10, 3), (10, 7), (11, 0)),
+    reason="PrimTS NVFP4 requires SM100, SM103, SM107 or SM110",
 )
 
 
@@ -689,8 +691,13 @@ def _make_nvfp4_mtp(tmp_path, share_topk):
 
 @pytest.fixture
 def nvfp4_owner(tmp_path, dist_init):
-    if current_platform.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("PrimTS NVFP4 requires SM100, SM103, or SM107")
+    if current_platform.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (11, 0),
+    ):
+        pytest.skip("PrimTS NVFP4 requires SM100, SM103, SM107 or SM110")
     config, mtp = _make_nvfp4_mtp(tmp_path, False)
     return config, mtp.layers[0].self_attn
 
@@ -2641,13 +2648,22 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
             )
 
 
-@requires_qsa_kernels
-@pytest.mark.skipif(
-    (cap := current_platform.get_device_capability()) is None
-    or cap < (8, 9)
-    or cap.major not in (8, 9),
-    reason="Requires SM89-SM90 FlashInfer default backend",
+def _nvfp4_paged_backend() -> str | None:
+    return qsa_nvfp4_ops.qsa_nvfp4_paged_backend(
+        current_platform.get_device_capability()
+    )
+
+
+requires_nvfp4_paged_backend = pytest.mark.skipif(
+    _nvfp4_paged_backend() is None,
+    reason="NVFP4 QSA paged attention requires FlashInfer's SM89-SM90 default "
+    "backend or its SM12x Cake backend",
 )
+
+
+@requires_qsa_kernels
+@requires_sm89
+@requires_nvfp4_paged_backend
 def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
     """Verify FlashInfer qsa_sparse_paged_attention NVFP4 path matches reference."""
     data = nvfp4_reader_inputs
@@ -2664,7 +2680,51 @@ def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
         False,
         out,
         data["gate"],
+        backend=_nvfp4_paged_backend(),
     )
+    torch.testing.assert_close(
+        out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
+    )
+
+
+@requires_qsa_kernels
+@requires_sm89
+@pytest.mark.skipif(
+    _nvfp4_paged_backend() != "cake",
+    reason="Requires FlashInfer's SM12x Cake backend",
+)
+def test_qsa_nvfp4_cake_paged_attention_graph(nvfp4_reader_inputs) -> None:
+    """A captured Cake decode replays bit for bit what an eager call computes."""
+    data = nvfp4_reader_inputs
+    out = torch.empty_like(data["q"])
+
+    def run():
+        qsa_nvfp4_ops.qsa_nvfp4_paged_attention(
+            data["q"],
+            data["k"],
+            data["v"],
+            data["blocks"],
+            data["table"],
+            data["token_to_req"],
+            data["positions"],
+            4,
+            False,
+            out,
+            data["gate"],
+            backend="cake",
+        )
+
+    run()
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    data["q"].mul_(0.5)
+    data["gate"].neg_()
+    graph.replay()
+    replayed = out.clone()
+    run()
+    torch.testing.assert_close(replayed, out, rtol=0, atol=0)
     torch.testing.assert_close(
         out, _nvfp4_reader_reference(data, slice(None)), atol=2e-2, rtol=2e-2
     )
