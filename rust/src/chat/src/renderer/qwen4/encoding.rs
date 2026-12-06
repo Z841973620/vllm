@@ -432,11 +432,6 @@ fn render_content(
                             part_index,
                         )?;
                     }
-                    ChatContentPart::ToolReference { name } => {
-                        return Err(chat_template_thrown!(
-                            "unsupported Qwen4 content part type tool_reference ({name})"
-                        ));
-                    }
                 }
             }
             Ok(())
