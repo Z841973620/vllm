@@ -1175,10 +1175,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "Building Kimi K3 AttnRes for archs: ${KIMI_K3_ATTN_RES_ARCHS}")
   endif()
 
-  # tcgen05 HyperConnection kernels are specific to the SM100 family.
+  # tcgen05 HyperConnection kernels are specific to the SM100 family:
+  # 10.x and SM110 (Thor), not SM120/121. "10.0f" alone cannot reach SM110
+  # (its major is 11), so name that family member too, like the CUDA 13
+  # branch of scaled_mm_c3x_sm100 does.
   if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
     cuda_archs_loose_intersection(QWEN4_EXP_HC_ARCHS
-      "10.0f" "${CUDA_ARCHS}")
+      "10.0f;11.0f" "${CUDA_ARCHS}")
   endif()
   if(QWEN4_EXP_HC_ARCHS)
     set(QWEN4_EXP_HC_SRC

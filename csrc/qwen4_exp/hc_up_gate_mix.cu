@@ -213,7 +213,9 @@ __global__ void __launch_bounds__(Cfg::kThreads, 1)
                           const __grid_constant__ CUtensorMap tm_w_up,
                           const __grid_constant__ CUtensorMap tm_xn,
                           const __grid_constant__ CUtensorMap tm_out, int M) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
+  // SM100 family: 10.x and SM110 (Thor) share the tcgen05/TMEM model this
+  // kernel is built on; SM120/121 do not, and take other paths from Python.
   constexpr uint32_t BC = Cfg::BC, BLOCK_N = Cfg::BLOCK_N;
   constexpr uint32_t kStages = Cfg::kStages, kAccStages = Cfg::kAccStages,
                      kXStages = Cfg::kXStages;
@@ -610,7 +612,8 @@ void qwen4_exp_hc_up_gate_mix(torch::stable::Tensor& out,
   const torch::stable::accelerator::DeviceGuard device_guard(
       lowrank.get_device_index());
   const cudaDeviceProp* prop = get_device_prop();
-  STD_TORCH_CHECK(prop->major == 10, "requires an SM100-family GPU");
+  STD_TORCH_CHECK(prop->major == 10 || (prop->major == 11 && prop->minor == 0),
+                  "requires an SM100-family GPU incl. SM110");
   if (H == 2560) {
     if (M >= kLargeM) {
       launch<LargeM<2560, 320>>(out, lowrank, xn, w_up, M, prop);
