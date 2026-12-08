@@ -428,6 +428,8 @@ def _prefill_logits(
         TILE_R, STAGES, num_warps = 64, 2, 4
     BLOCK_N = 64
     K_TILES = 16
+    if torch.cuda.get_device_capability()[0] < 8:  # sm75: 64 KiB shared memory
+        TILE_R, STAGES, num_warps, K_TILES = 16, 1, 4, 8
     grid = (
         page_table.shape[0],
         triton.cdiv(min(num_queries, max_query_len), TILE_R),

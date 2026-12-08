@@ -24,6 +24,28 @@ def get_quark_ocp_mx_group_size(
     if quant_config is None:
         return None
 
+    from vllm.model_executor.layers.quantization.compressed_tensors import (
+        compressed_tensors as _ct,
+    )
+
+    if isinstance(quant_config, _ct.CompressedTensorsConfig):
+        # Narrowly scoped: pack-quantized INT weights with a static group on
+        # the input dim. Report the group size so a misaligned TP shard can be
+        # detected and replicated under expert parallelism. Only reached from
+        # the Qwen3-Next / Qwen4-Exp shared-expert TP alignment check.
+        if quant_config.quant_format == "pack-quantized":
+            for scheme in (quant_config.target_scheme_map or {}).values():
+                weights = (scheme or {}).get("weights")
+                if weights is None:
+                    continue
+                if (
+                    str(getattr(weights, "strategy", "")).lower() == "group"
+                    and getattr(weights, "group_size", None)
+                    and str(getattr(weights, "type", "")).lower().endswith("int")
+                ):
+                    return int(weights.group_size)
+        return None
+
     from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
     from vllm.model_executor.layers.quantization.quark.utils import should_ignore_layer
 

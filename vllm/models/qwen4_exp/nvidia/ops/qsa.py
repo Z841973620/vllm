@@ -804,10 +804,10 @@ def qsa_sparse_paged_attention(
     assert token_to_req.stride(0) == 1
 
     if out is None:
-        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+        out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     if out.shape != q.shape:
         raise ValueError("QSA sparse output must match its query")
-    assert out.dtype == torch.bfloat16 and out.device == q.device
+    assert out.dtype in (torch.bfloat16, torch.float16) and out.device == q.device
     assert out.stride(2) == 1
     assert output_gate.is_contiguous()
     output_gate_view = output_gate.view_as(q)
