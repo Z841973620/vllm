@@ -11,8 +11,11 @@ from vllm.model_executor.layers.utils import default_unquantized_gemm
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
-    not (current_platform.is_cuda() and current_platform.is_device_capability(60)),
-    reason="requires GP100",
+    not (
+        current_platform.is_cuda()
+        and current_platform.get_device_capability() in ((6, 0), (6, 1))
+    ),
+    reason="requires SM60 or SM61",
 )
 
 

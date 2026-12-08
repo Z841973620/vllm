@@ -262,7 +262,8 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         return (
             current_platform.is_cuda()
             and hidden_states.is_cuda
-            and current_platform.is_device_capability(60, hidden_states.get_device())
+            and current_platform.get_device_capability(hidden_states.get_device())
+            in ((6, 0), (6, 1))
             and hasattr(torch.ops._C, "pascal_mtp_moe")
             and not envs.VLLM_BATCH_INVARIANT
             and self._lora_context is None

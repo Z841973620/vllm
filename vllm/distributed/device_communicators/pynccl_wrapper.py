@@ -181,6 +181,17 @@ class Function:
 
 
 class NCCLLibrary:
+    # These APIs are not needed by the basic collective operations.
+    optional_functions = frozenset(
+        {
+            "ncclCommSuspend",
+            "ncclCommResume",
+            "ncclCommWindowRegister",
+            "ncclCommWindowDeregister",
+            "ncclCommQueryProperties",
+        }
+    )
+
     exported_functions = [
         # const char* ncclGetErrorString(ncclResult_t result)
         Function("ncclGetErrorString", ctypes.c_char_p, [ncclResult_t]),
@@ -375,6 +386,7 @@ class NCCLLibrary:
 
     def __init__(self, so_file: str | None = None):
         so_file = so_file or find_nccl_library()
+        self._library_path = so_file
 
         try:
             if so_file not in NCCLLibrary.path_to_dict_mapping:
@@ -400,44 +412,43 @@ class NCCLLibrary:
             for func in NCCLLibrary.exported_functions:
                 try:
                     f = getattr(self.lib, func.name)
-                    f.restype = func.restype
-                    f.argtypes = func.argtypes
-                    _funcs[func.name] = f
                 except AttributeError:
-                    if func.name in [
-                        "ncclCommWindowRegister",
-                        "ncclCommWindowDeregister",
-                    ]:
-                        if envs.VLLM_USE_NCCL_SYMM_MEM:
-                            logger.warning_once(
-                                "The symbol %s is not found in the NCCL "
-                                "library %s. To enable VLLM_USE_NCCL_SYMM_MEM "
-                                " please update your NCCL version to >= "
-                                "2.27.03.",
-                                func.name,
-                                so_file,
-                            )
-                        if current_platform.is_rocm():
-                            # Having an exception here on ROCm platform is
-                            # not allowed during graph capturing
-                            continue
-                    elif func.name == "ncclCommQueryProperties":
-                        # Optional on NCCL versions older than 2.29.
-                        continue
-                    elif func.name in ("ncclCommSuspend", "ncclCommResume"):
-                        # RCCL doesn't export these; NCCL >= 2.29.7 does, and
-                        # vLLM's CUDA path already requires that version.
-                        # PyNcclCommunicator checks has_symbol() before
-                        # calling either.
-                        if current_platform.is_rocm():
-                            continue
-                    raise
+                    if func.name not in NCCLLibrary.optional_functions:
+                        raise
+                    if (
+                        func.name
+                        in (
+                            "ncclCommWindowRegister",
+                            "ncclCommWindowDeregister",
+                        )
+                        and envs.VLLM_USE_NCCL_SYMM_MEM
+                    ):
+                        logger.warning_once(
+                            "The symbol %s is not found in the NCCL "
+                            "library %s. To enable VLLM_USE_NCCL_SYMM_MEM "
+                            "please update your NCCL version to >= 2.27.03.",
+                            func.name,
+                            so_file,
+                        )
+                    continue
+                f.restype = func.restype
+                f.argtypes = func.argtypes
+                _funcs[func.name] = f
             NCCLLibrary.path_to_dict_mapping[so_file] = _funcs
         self._funcs = NCCLLibrary.path_to_dict_mapping[so_file]
 
     def has_symbol(self, name: str) -> bool:
         """Whether the loaded NCCL/RCCL library exports the given symbol."""
         return name in self._funcs
+
+    def _get_optional_function(self, name: str) -> Any:
+        function = self._funcs.get(name)
+        if function is None:
+            raise RuntimeError(
+                f"NCCL function {name} is not available in the loaded library "
+                f"{self._library_path}."
+            )
+        return function
 
     def ncclGetErrorString(self, result: ncclResult_t) -> str:
         return self._funcs["ncclGetErrorString"](result).decode("utf-8")
@@ -618,10 +629,10 @@ class NCCLLibrary:
         self.NCCL_CHECK(self._funcs["ncclCommAbort"](comm))
 
     def ncclCommSuspend(self, comm: ncclComm_t, flags: int) -> None:
-        self.NCCL_CHECK(self._funcs["ncclCommSuspend"](comm, flags))
+        self.NCCL_CHECK(self._get_optional_function("ncclCommSuspend")(comm, flags))
 
     def ncclCommResume(self, comm: ncclComm_t) -> None:
-        self.NCCL_CHECK(self._funcs["ncclCommResume"](comm))
+        self.NCCL_CHECK(self._get_optional_function("ncclCommResume")(comm))
 
     def ncclGroupStart(self) -> None:
         self.NCCL_CHECK(self._funcs["ncclGroupStart"]())
@@ -634,14 +645,16 @@ class NCCLLibrary:
     ) -> ncclWindow_t:
         window = ncclWindow_t()
         self.NCCL_CHECK(
-            self._funcs["ncclCommWindowRegister"](
+            self._get_optional_function("ncclCommWindowRegister")(
                 comm, buff, size, ctypes.byref(window), win_flags
             )
         )
         return window
 
     def ncclCommWindowDeregister(self, comm: ncclComm_t, window: ncclWindow_t) -> None:
-        self.NCCL_CHECK(self._funcs["ncclCommWindowDeregister"](comm, window))
+        self.NCCL_CHECK(
+            self._get_optional_function("ncclCommWindowDeregister")(comm, window)
+        )
 
 
 __all__ = [

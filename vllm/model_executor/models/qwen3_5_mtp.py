@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen3_5 MTP model."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 from torch import nn
@@ -52,6 +54,21 @@ from .utils import (
 logger = init_logger(__name__)
 
 
+_target_shared_weights: ContextVar[VllmConfig | None] = ContextVar(
+    "qwen3_5_mtp_target_shared_weights", default=None
+)
+
+
+@contextmanager
+def defer_target_shared_weights(vllm_config: VllmConfig) -> Iterator[None]:
+    """Skip shared matrices until the new runner attaches the loaded target."""
+    token = _target_shared_weights.set(vllm_config)
+    try:
+        yield
+    finally:
+        _target_shared_weights.reset(token)
+
+
 @support_torch_compile(
     dynamic_arg_dims={
         "input_ids": 0,
@@ -66,7 +83,13 @@ logger = init_logger(__name__)
 class Qwen3_5MultiTokenPredictor(nn.Module):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        defer_shared_weights: bool = False,
+    ):
         super().__init__()
 
         model_config = vllm_config.model_config
@@ -81,9 +104,10 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         self.mtp_start_layer_idx = config.num_hidden_layers
         self.num_mtp_layers = getattr(config, "mtp_num_hidden_layers", 1)
 
-        self.embed_tokens = VocabParallelEmbedding(
-            self.vocab_size,
-            config.hidden_size,
+        self.embed_tokens = (
+            PPMissingLayer()
+            if defer_shared_weights
+            else VocabParallelEmbedding(self.vocab_size, config.hidden_size)
         )
 
         # Workaround: mtp.fc is stored as BF16 in NVFP4 checkpoints but is
@@ -230,11 +254,22 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
 
         super().__init__()
         self.config = config
+        self._defer_target_shared_weights = (
+            _target_shared_weights.get() is vllm_config
+            and not getattr(self, "has_own_embed_tokens", False)
+            and not getattr(self, "has_own_lm_head", False)
+        )
+        if self._defer_target_shared_weights:
+            logger.info_once(
+                "Qwen MTP will reuse target embeddings and LM head after loading."
+            )
         self.model = Qwen3_5MultiTokenPredictor(
-            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "mtp")
+            vllm_config=vllm_config,
+            prefix=maybe_prefix(prefix, "mtp"),
+            defer_shared_weights=self._defer_target_shared_weights,
         )
 
-        if get_pp_group().is_last_rank:
+        if get_pp_group().is_last_rank and not self._defer_target_shared_weights:
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
@@ -300,6 +335,10 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
         return self.logits_processor(self.lm_head, hidden_states)
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
+        if self._defer_target_shared_weights and any(
+            key in name for key in ("embed_tokens", "lm_head")
+        ):
+            return True
         return not name.startswith("mtp.") and not any(
             key in name for key in ["embed_tokens", "lm_head"]
         )

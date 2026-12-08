@@ -211,8 +211,8 @@ void pascal_mtp_attention(Tensor q, Tensor k, Tensor v, Tensor table,
                   "insufficient contiguous FP32 segment workspace");
   const torch::stable::accelerator::DeviceGuard guard(device);
   const auto* props = get_device_prop();
-  STD_TORCH_CHECK(props->major == 6 && props->minor == 0,
-                  "pascal_mtp_attention requires SM60");
+  STD_TORCH_CHECK(props->major == 6 && (props->minor == 0 || props->minor == 1),
+                  "pascal_mtp_attention requires SM60 or SM61");
   AttentionParams p{static_cast<const half*>(q.const_data_ptr()),
                     static_cast<const half*>(k.const_data_ptr()),
                     static_cast<const half*>(v.const_data_ptr()),

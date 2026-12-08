@@ -19,9 +19,10 @@ def run(
     segments: int,
     repeats: int,
     workspace_rows: int | None,
+    heads: int = 6,
 ) -> None:
     torch.manual_seed(42)
-    heads, dim = 6, 256
+    dim = 256
     num_blocks = (kv_len + block - 1) // block
     table = torch.randperm(batch_size * num_blocks, device="cuda").int()
     table = table.view(batch_size, num_blocks)
@@ -102,7 +103,7 @@ def run(
             )
             max_error = max(max_error, (out[sl].float() - reference).abs().max().item())
     print(
-        f"B={batch_size} H=6/1 D=256 Q={query_len} KV={kv_len} "
+        f"B={batch_size} H={heads}/1 D=256 Q={query_len} KV={kv_len} "
         f"page={block} workspace={scratch[0]}x{segments} "
         f"unsegmented={timings['unsegmented']:.3f}ms "
         f"dispatch={timings['dispatch']:.3f}ms "
@@ -117,7 +118,12 @@ if __name__ == "__main__":
     parser.add_argument("--batch-sizes", nargs="+", type=int, default=[1, 4])
     parser.add_argument("--lengths", nargs="+", type=int, default=[4096, 32768])
     parser.add_argument("--query-len", type=int, choices=(1, 2, 3, 4), default=4)
-    parser.add_argument("--block-size", type=int, default=800)
+    parser.add_argument("--heads", type=int, choices=(4, 6), default=6)
+    parser.add_argument(
+        "--block-size",
+        type=int,
+        help="Defaults to 544 for four query heads, otherwise 800.",
+    )
     parser.add_argument(
         "--segments", nargs="+", type=int, choices=(16, 32, 64), default=[16]
     )
@@ -128,6 +134,10 @@ if __name__ == "__main__":
     )
     parser.add_argument("--repeats", type=int, default=12)
     args = parser.parse_args()
+    if torch.cuda.get_device_capability() not in ((6, 0), (6, 1)):
+        parser.error("requires an SM60 or SM61 GPU")
+    if args.block_size is None:
+        args.block_size = 544 if args.heads == 4 else 800
     for batch_size, kv_len, segments in itertools.product(
         args.batch_sizes, args.lengths, args.segments
     ):
@@ -139,4 +149,5 @@ if __name__ == "__main__":
             segments,
             args.repeats,
             args.workspace_rows,
+            args.heads,
         )

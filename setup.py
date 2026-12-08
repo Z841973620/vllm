@@ -1129,6 +1129,7 @@ class precompiled_wheel_utils:
                             "vllm/_deepselect_C.abi3.so",
                             "vllm/vllm_flash_attn/_vllm_fa2_C.abi3.so",
                             "vllm/vllm_flash_attn/_vllm_fa3_C.abi3.so",
+                            "vllm/vllm_flash_attn/LICENSE",
                             "vllm/cumem_allocator.abi3.so",
                             "vllm/spinloop.abi3.so",
                             "vllm/fs_io_C.abi3.so",
@@ -1136,6 +1137,13 @@ class precompiled_wheel_utils:
                             "vllm/_rocm_C.abi3.so",
                         }
                     )
+                    # Py_buffer requires CPython-specific helpers on Python 3.10.
+                    extension_suffix = sysconfig.get_config_var("EXT_SUFFIX")
+                    if extension_suffix and extension_suffix.startswith(".cpython-"):
+                        exact_members.update(
+                            f"vllm/{name}{extension_suffix}"
+                            for name in ("fs_io_C", "spinloop")
+                        )
                 if extract_rust_frontend:
                     exact_members.add("vllm/vllm-rs")
 

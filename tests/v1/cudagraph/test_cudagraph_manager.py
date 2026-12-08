@@ -9,14 +9,18 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from vllm.compilation.decorators import support_torch_compile
+from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.config import (
     CompilationConfig,
+    CompilationMode,
     CUDAGraphMode,
     ParallelConfig,
     SchedulerConfig,
     VllmConfig,
 )
 from vllm.distributed.device_communicators import pynccl_allocator
+from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import cudagraph_utils as gpu_cudagraph_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -28,6 +32,9 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import (
 )
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.cudagraph_utils import (
     SpeculatorCudaGraphManager,
+)
+from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
+    TargetDependentARSpeculator,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -76,6 +83,8 @@ def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
         "get_global_graph_pool",
         lambda: graph_pool,
     )
+
+    monkeypatch.setattr(gpu_cudagraph_utils, "current_stream", lambda: MagicMock())
 
     manager = gpu_cudagraph_utils.CudaGraphManager(
         vllm_config=_create_vllm_config(),
@@ -592,3 +601,135 @@ def test_divisor_query_len_dispatch_is_unchanged(
         assert desc.cg_mode == CUDAGraphMode.FULL, num_tokens
         assert desc.num_tokens == expected, num_tokens
         assert desc.num_reqs == expected // decode_query_len, num_tokens
+
+
+@pytest.mark.parametrize("enforce_eager", [True, False, None])
+def test_target_dependent_ar_enforce_eager(enforce_eager, monkeypatch):
+    """Draft eager bypasses nested compilation and graphs without changing target."""
+    torch._dynamo.reset()
+    config = _create_vllm_config()
+    config.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    config.speculative_config = SimpleNamespace(
+        enforce_eager=enforce_eager, uses_dynamic_speculative_decoding=lambda: False
+    )
+    registry = config.compilation_config.static_forward_context
+    monkeypatch.setattr(
+        gpu_cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform, "get_global_graph_pool", lambda: object()
+    )
+    # Exercise the real decorator's loaded-artifact dispatch without Inductor or CUDA.
+    monkeypatch.setattr(
+        TorchCompileWithNoGuardsWrapper, "__init__", lambda self, **kwargs: None
+    )
+    helper_compilations = []
+
+    def backend(graph, example_inputs):
+        helper_compilations.append(graph)
+        return graph.forward
+
+    @torch.compile(backend=backend)
+    def compiled_helper(x):
+        return x + 1
+
+    @support_torch_compile
+    class Inner(torch.nn.Module):
+        def __init__(self, vllm_config: object = None):
+            super().__init__()
+            del vllm_config
+
+        def forward(self, x: torch.Tensor):
+            return compiled_helper(x)
+
+    @support_torch_compile
+    class Draft(torch.nn.Module):
+        def __init__(self, vllm_config: object = None):
+            super().__init__()
+            self.inner = Inner(vllm_config=vllm_config)
+
+        def forward(
+            self, input_ids, positions, hidden_states: torch.Tensor, inputs_embeds
+        ):
+            return self.inner(hidden_states)
+
+    model = Draft(vllm_config=config)
+    compiled_outer = MagicMock(side_effect=lambda _self, **kw: model.forward(**kw))
+    compiled_inner = MagicMock(side_effect=lambda _self, x: model.inner.forward(x))
+    model.aot_compiled_fn = compiled_outer
+    model.inner.aot_compiled_fn = compiled_inner
+
+    class TestSpeculator(TargetDependentARSpeculator):
+        def load_draft_model(self, target_model, target_attn_layer_names):
+            del target_attn_layer_names
+            raise NotImplementedError
+
+    draft = TestSpeculator.__new__(TestSpeculator)
+    draft.vllm_config = config
+    draft.speculative_config = config.speculative_config
+    draft.device = torch.device("cpu")
+    draft.num_speculative_steps = 3
+    draft.init_cudagraph_manager(CUDAGraphMode.FULL)
+    for manager, query_len in (
+        (draft.prefill_cudagraph_manager, 4),
+        (draft.decode_cudagraph_manager, 1),
+    ):
+        assert manager is not None
+        assert manager.needs_capture() == (not enforce_eager)
+        # Verify runtime dispatch, not just that capture is skipped.
+        manager._graphs_captured = True
+        desc = manager.dispatch(1, query_len, query_len, 0)
+        assert desc.cg_mode == (
+            CUDAGraphMode.NONE if enforce_eager else CUDAGraphMode.FULL
+        )
+    if enforce_eager:
+        # No GPU buffers/metadata exist in this fixture: capture must return first.
+        draft.capture()
+
+    draft.input_buffers = SimpleNamespace(
+        input_ids=torch.arange(4), positions=torch.arange(4)
+    )
+    draft.hidden_states = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    draft.pcp_manager = None
+    draft.supports_mm_inputs = False
+    draft.model = model
+    model_inputs = dict(
+        input_ids=draft.input_buffers.input_ids,
+        positions=draft.input_buffers.positions,
+        hidden_states=draft.hidden_states,
+        inputs_embeds=None,
+    )
+    with set_forward_context({}, config):
+        # A nested draft call must restore the target context and compiler stance.
+        target_context = get_forward_context()
+        assert draft.prefill_cudagraph_manager is not None
+        with patch.object(
+            draft.prefill_cudagraph_manager,
+            "run_pw_graph",
+            wraps=draft.prefill_cudagraph_manager.run_pw_graph,
+        ) as piecewise:
+            output, feedback = draft._run_model(
+                4, {}, {}, None, CUDAGraphMode.PIECEWISE
+            )
+        torch.testing.assert_close(output, draft.hidden_states + 1)
+        assert feedback is output
+        assert piecewise.called == (not enforce_eager)
+        assert compiled_outer.called == (not enforce_eager)
+        assert compiled_inner.called == (not enforce_eager)
+        assert bool(helper_compilations) == (not enforce_eager)
+        assert get_forward_context() is target_context
+        assert not target_context.skip_compiled
+
+        # The same decorated module still takes its compiled path for the target.
+        expected_calls = 1 if enforce_eager else 2
+        torch.testing.assert_close(model(**model_inputs), draft.hidden_states + 1)
+        assert compiled_outer.call_count == expected_calls
+        assert compiled_inner.call_count == expected_calls
+        assert helper_compilations
+
+    assert config.compilation_config.mode == CompilationMode.VLLM_COMPILE
+    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
+    assert config.compilation_config.static_forward_context is registry
+    torch._dynamo.reset()

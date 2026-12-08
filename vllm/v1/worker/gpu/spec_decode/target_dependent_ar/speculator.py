@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -87,6 +88,13 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
         super()._configure_decode_metadata_update()
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        if self.speculative_config.enforce_eager:
+            cudagraph_mode = CUDAGraphMode.NONE
+            logger.info_once(
+                "Speculative enforce_eager enabled: draft torch.compile and "
+                "CUDA graphs are disabled; target settings are unchanged."
+            )
+
         # Initialize cudagraph manager for draft prefill (draft position 0).
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
             self.vllm_config,
@@ -107,6 +115,9 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
         )
 
     def capture(self) -> None:
+        if self.speculative_config.enforce_eager:
+            return
+
         logger.info("Capturing model for speculator...")
         # Reset indices to zeros to prevent stale values from prior
         # dummy runs to cause out-of-bounds indexing during capture.
@@ -378,16 +389,29 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
         if self.pcp_manager is not None:
             input_buffers = self.pcp_manager.get_draft_input_buffers(self.input_buffers)
             is_padding = input_buffers.is_padding[:num_tokens]
+        enforce_eager = bool(self.speculative_config.enforce_eager)
+        if enforce_eager:
+            cudagraph_runtime_mode = CUDAGraphMode.NONE
+        # The draft shares the target's compilation config and attention registry.
+        # Scope both bypasses to this forward, including nested model decorators
+        # and independent torch.compile helpers such as embedding masks.
+        compiler_context = (
+            torch.compiler.set_stance("force_eager") if enforce_eager else nullcontext()
+        )
         batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
-        with set_forward_context(
-            attn_metadata,
-            self.vllm_config,
-            num_tokens=num_tokens,
-            cudagraph_runtime_mode=cudagraph_runtime_mode,
-            num_tokens_across_dp=num_tokens_across_dp,
-            slot_mapping=slot_mappings,
-            batch_descriptor=batch_descriptor,
-            is_padding=is_padding,
+        with (
+            compiler_context,
+            set_forward_context(
+                attn_metadata,
+                self.vllm_config,
+                num_tokens=num_tokens,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
+                num_tokens_across_dp=num_tokens_across_dp,
+                slot_mapping=slot_mappings,
+                batch_descriptor=batch_descriptor,
+                skip_compiled=enforce_eager,
+                is_padding=is_padding,
+            ),
         ):
             inputs_embeds = None
             if self.supports_mm_inputs:

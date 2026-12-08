@@ -6,6 +6,7 @@ import torch
 
 from tests.kernels.utils import opcheck
 from vllm import _custom_ops as ops  # noqa: F401
+from vllm.platforms import current_platform
 
 
 def test_gptq_shuffle_opcheck():
@@ -35,8 +36,11 @@ def test_gptq_gemm_opcheck():
 )
 @pytest.mark.parametrize("v2", [False, True])
 def test_pascal_gptq_grouped_matmul(m, k, n, v2):
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (6, 0):
-        pytest.skip("requires GP100")
+    if not (
+        current_platform.is_cuda()
+        and current_platform.get_device_capability() in ((6, 0), (6, 1))
+    ):
+        pytest.skip("requires Pascal")
 
     rng = torch.Generator().manual_seed(73)
     shifts = torch.arange(0, 32, 4, dtype=torch.int32)
@@ -151,3 +155,71 @@ def test_pascal_gptq_grouped_matmul(m, k, n, v2):
                 # The last input is one, column 2 has zero-point 8 and scale 1.
                 # Replay must refresh its aligned clone from the changed weights.
                 assert (captured[:, 2] == -8).all()
+
+
+@pytest.mark.parametrize(
+    "m,group_size", [(1, 32), (4, 64), (8, 128), (9, 32), (50, 64), (51, 128)]
+)
+@pytest.mark.parametrize("v2", [False, True])
+def test_sm61_gptq_shuffle_groups_and_graph_replay(m, group_size, v2):
+    if not current_platform.is_cuda() or not current_platform.is_device_capability(61):
+        pytest.skip("requires SM61")
+
+    # Cross the 512-output tile, eight-row template and M=50 GEMM boundaries.
+    k, n = 256, 520
+    rng = torch.Generator().manual_seed(74)
+    shifts = torch.arange(0, 32, 4, dtype=torch.int32)
+    raw = torch.randint(
+        -(2**31), 2**31 - 1, (k // 8, n), dtype=torch.int32, generator=rng
+    )
+    zeros = torch.randint(0, 16, (k // group_size, n), dtype=torch.int32, generator=rng)
+    scales = (torch.rand(zeros.shape, generator=rng) / 64 + 2**-12).half()
+    codes = ((raw[:, :, None] >> shifts) & 15).permute(0, 2, 1).reshape(k, n)
+    weights = (codes - (zeros + int(not v2)).repeat_interleave(group_size, 0)).float()
+    weights *= scales.float().repeat_interleave(group_size, 0)
+    packed_zeros = (zeros.view(k // group_size, n // 8, 8) << shifts).sum(
+        -1, dtype=torch.int32
+    )
+    packed = raw.cuda()
+    ops.gptq_shuffle(packed, 4)
+    device_zeros, device_scales = packed_zeros.cuda(), scales.cuda()
+    x = torch.zeros(m, k, device="cuda", dtype=torch.float16)
+    ops.gptq_gemm(x, packed, device_zeros, device_scales, True, v2, 4)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = ops.gptq_gemm(x, packed, device_zeros, device_scales, True, v2, 4)
+
+    # One-hot inputs check inverse shuffle and both sides of group boundaries
+    # independently of dot-product accumulation order.
+    for start in (0, 7, 31, 32, 63, 64, 127, 128, 255):
+        indices = (torch.arange(m) + start) % k
+        x.zero_()
+        x[torch.arange(m, device="cuda"), indices.cuda()] = 1
+        graph.replay()
+        torch.testing.assert_close(
+            actual.cpu(), weights[indices].half(), rtol=0, atol=0
+        )
+
+    host_x = torch.randn(m, k, generator=rng).half()
+    x.copy_(host_x)
+    graph.replay()
+    reference = host_x.float() @ weights
+    error = actual.cpu().float() - reference
+    assert torch.isfinite(actual).all()
+    assert error.norm() <= 0.003 * reference.norm() + 1e-6
+
+
+def test_sm61_gptq_scales_before_fp16_output_avoid_dot_overflow():
+    if not current_platform.is_cuda() or not current_platform.is_device_capability(61):
+        pytest.skip("requires SM61")
+
+    # An unscaled dot exceeds FP16 while its group-scaled result is exact.
+    k, n = 128, 512
+    packed = torch.full((k // 8, n), -1717986919, device="cuda", dtype=torch.int32)
+    ops.gptq_shuffle(packed, 4)
+    zeros = torch.full((1, n // 8), 0x77777777, device="cuda", dtype=torch.int32)
+    scales = torch.full((1, n), 1 / 1024, device="cuda", dtype=torch.float16)
+    x = torch.zeros(1, k, device="cuda", dtype=torch.float16)
+    x[:, :8] = 65504
+    actual = ops.gptq_gemm(x, packed, zeros, scales, True, False, 4)
+    torch.testing.assert_close(actual, torch.full_like(actual, 511.75), rtol=0, atol=0)

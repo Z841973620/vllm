@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Time GP100 GPTQ CUDA graph replay with real TP4 weights from Qwen3.8-27B."""
+"""Time Pascal GPTQ CUDA graph replay with real TP4 weights from Qwen3.8-27B."""
 
 import argparse
 import json
@@ -67,7 +67,7 @@ def device_weights(packed, scales):
     return weight, zero, scale
 
 
-def benchmark_output_projections(args, weight_map):
+def benchmark_output_projection_batch(args, weight_map, m):
     # One projection is 3.75 MiB and can fit in GP100's L2. Cycle through eight
     # layers to measure the weight traffic seen between successive model steps.
     runs, errors = [], []
@@ -81,7 +81,7 @@ def benchmark_output_projections(args, weight_map):
             for key in ("weight_packed", "weight_scale")
         )
         scales = scales.half()
-        x = torch.randn(4, 1536).half()
+        x = torch.randn(m, 1536).half()
         ref = reference_output(packed, scales, x.float())
         run = partial(
             torch.ops._C.gptq_gemm,
@@ -101,7 +101,7 @@ def benchmark_output_projections(args, weight_map):
             json.dumps(
                 dict(
                     projection="out",
-                    m=4,
+                    m=m,
                     k=1536,
                     n=5120,
                     layers=layers,
@@ -114,20 +114,29 @@ def benchmark_output_projections(args, weight_map):
         )
 
 
+def benchmark_output_projections(args, weight_map):
+    for m in args.batch_sizes:
+        benchmark_output_projection_batch(args, weight_map, m)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--rank", type=int, choices=range(4), default=0)
-    parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 4, 8, 16])
+    parser.add_argument("--batch-sizes", type=int, nargs="+")
     parser.add_argument("--library", type=Path, help="Use a specific built _C library")
     parser.add_argument("--calls", type=int, default=12)
     parser.add_argument("--repeats", type=int, default=9)
     parser.add_argument(
         "--output-projections",
         action="store_true",
-        help="Time M=4 output projections from one and eight TP4 layers",
+        help="Time output projections from one and eight TP4 layers (default M=4)",
     )
     args = parser.parse_args()
+    if args.batch_sizes is None:
+        args.batch_sizes = [4] if args.output_projections else [1, 4, 8, 16]
+    if min(args.batch_sizes) < 1 or args.calls < 1 or args.repeats < 1:
+        parser.error("batch sizes, calls and repeats must be positive")
     if args.library:
         torch.ops.load_library(str(args.library.resolve(strict=True)))
     else:

@@ -288,8 +288,8 @@ void run_attention(Tensor out, Tensor q, Tensor k, Tensor v, Tensor table,
 
   const torch::stable::accelerator::DeviceGuard guard(device);
   const auto* props = get_device_prop();
-  STD_TORCH_CHECK(props->major == 6 && props->minor == 0,
-                  "pascal_prefill_attention requires SM60");
+  STD_TORCH_CHECK(props->major == 6 && (props->minor == 0 || props->minor == 1),
+                  "pascal_prefill_attention requires SM60 or SM61");
   const auto stream = get_current_cuda_stream(device);
   const auto handle = get_current_cuda_blas_handle();
   cudaStream_t handle_stream;

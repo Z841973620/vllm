@@ -192,23 +192,63 @@ __global__ void moe_wna16_gemm_kernel(
         }
       }
 
-      scalar_t2 weight_half2[16 / bit];
-      dequant<scalar_t2, bit>(expert_qweight_tmp[tmp_k % 4], weight_half2);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+      if constexpr (std::is_same<scalar_t, half>::value && bit == 4) {
+        // Retain FP16 weight rounding while avoiding SM61 half arithmetic.
+        const uint32_t packed = expert_qweight_tmp[tmp_k % 4];
+        const float scale = __low2float(scale_f2);
+        const float zero = __low2float(qzero_f2);
+        half2 rounded_weight[4];
+  #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float lo = float((packed >> (4 * i)) & 15) - zero;
+          const float hi = float((packed >> (4 * (i + 4))) & 15) - zero;
+          rounded_weight[i] = __floats2half2_rn(lo * scale, hi * scale);
+        }
+        float2 weight[4];
+  #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          weight[i] = __half22float2(rounded_weight[i]);
+        }
+        // Accumulate each eight-K partial in FP32 before the outer sum.
+        for (int m = 0; m < num_valid_tokens; ++m) {
+          float2 partial = {0.0f, 0.0f};
+  #pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const int offset = m * BLOCK_SIZE_K / 2 + tmp_k * 4 + i;
+            const float2 x = __half22float2(block_input_half2[offset]);
+            partial.x = __fmaf_rn(weight[i].x, x.x, partial.x);
+            partial.y = __fmaf_rn(weight[i].y, x.y, partial.y);
+          }
+          const float sum = partial.x + partial.y;
+          if (tmp_k == 0)
+            res[m] = sum;
+          else
+            res[m] += sum;
+        }
+      } else
+#endif
+      {
+        scalar_t2 weight_half2[16 / bit];
+        dequant<scalar_t2, bit>(expert_qweight_tmp[tmp_k % 4], weight_half2);
 
-      for (int m = 0; m < num_valid_tokens; m++) {
-        res2 = {};
+        for (int m = 0; m < num_valid_tokens; m++) {
+          res2 = {};
 
 #pragma unroll
-        for (int i = 0; i < 16 / bit; i++) {
-          int32_t offset_input = m * BLOCK_SIZE_K / 2 + tmp_k * (16 / bit) + i;
-          res2 = __hfma2(__hmul2(__hsub2(weight_half2[i], qzero_f2), scale_f2),
-                         block_input_half2[offset_input], res2);
-        }
+          for (int i = 0; i < 16 / bit; i++) {
+            int32_t offset_input =
+                m * BLOCK_SIZE_K / 2 + tmp_k * (16 / bit) + i;
+            res2 =
+                __hfma2(__hmul2(__hsub2(weight_half2[i], qzero_f2), scale_f2),
+                        block_input_half2[offset_input], res2);
+          }
 
-        if (tmp_k == 0) {
-          res[m] = Dtype::num2float(res2.x) + Dtype::num2float(res2.y);
-        } else {
-          res[m] += Dtype::num2float(res2.x) + Dtype::num2float(res2.y);
+          if (tmp_k == 0) {
+            res[m] = Dtype::num2float(res2.x) + Dtype::num2float(res2.y);
+          } else {
+            res[m] += Dtype::num2float(res2.x) + Dtype::num2float(res2.y);
+          }
         }
       }
     }

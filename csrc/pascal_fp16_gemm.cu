@@ -168,8 +168,8 @@ Tensor pascal_lm_head(Tensor input, Tensor weight) {
                   "pascal_lm_head supports M=1, 2, 4, 8 or 16");
   const torch::stable::accelerator::DeviceGuard guard(input.get_device_index());
   const auto* props = get_device_prop();
-  STD_TORCH_CHECK(props->major == 6 && props->minor == 0,
-                  "pascal_lm_head requires SM60");
+  STD_TORCH_CHECK(props->major == 6 && (props->minor == 0 || props->minor == 1),
+                  "pascal_lm_head requires SM60 or SM61");
   ensure_vector_aligned(input);
   ensure_vector_aligned(weight);
   auto output = torch::stable::new_empty(input, {m, kVocabShard});
@@ -210,8 +210,8 @@ Tensor pascal_fp16_projection(Tensor input, Tensor weight) {
                    (n == 256 && k == 2048) || (n == 2048 && k == 128);
   const torch::stable::accelerator::DeviceGuard guard(input.get_device_index());
   const auto* props = get_device_prop();
-  STD_TORCH_CHECK(props->major == 6 && props->minor == 0,
-                  "pascal_fp16_projection requires SM60");
+  STD_TORCH_CHECK(props->major == 6 && (props->minor == 0 || props->minor == 1),
+                  "pascal_fp16_projection requires SM60 or SM61");
   // Keep the token count symbolic when Dynamo exports a model subgraph.
   // ATen implements bias-free, two-dimensional linear as this matrix product.
   if (!(mtp && (m == 1 || m == 4)) && !(ba && m == 4)) {

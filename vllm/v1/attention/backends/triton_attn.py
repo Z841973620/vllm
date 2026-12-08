@@ -166,6 +166,19 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                     self.num_par_softmax_segments // NUM_PAR_SOFTMAX_SEGMENTS,
                 ),
             )
+        if (
+            vllm_config.scheduler_config.max_num_seqs == 1
+            and current_platform.is_cuda()
+            and current_platform.get_device_capability() in ((6, 0), (6, 1))
+            and (self.num_heads_q, self.block_size) in ((4, 544), (6, 800))
+            and self.num_heads_kv == 1
+            and self.headdim == 256
+        ):
+            # Q4 native MTP needs 128 segments per token even with small captures.
+            # Grow only scratch; preserve the dispatch threshold and C2+ layout.
+            max_num_tokens_3d = max(
+                max_num_tokens_3d, cdiv(4 * 128, self.num_par_softmax_segments)
+            )
         headdim_padded = next_power_of_2(self.headdim)
         self.softmax_segm_output = torch.empty(
             (
@@ -189,7 +202,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         )
         self.pascal_prefill = (
             current_platform.is_cuda()
-            and current_platform.is_device_capability(60)
+            and current_platform.get_device_capability() in ((6, 0), (6, 1))
             and (self.num_heads_q, self.block_size) in ((4, 544), (6, 800))
             and self.num_heads_kv == 1
             and self.headdim == 256

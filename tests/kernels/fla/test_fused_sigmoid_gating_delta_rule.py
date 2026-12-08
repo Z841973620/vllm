@@ -200,8 +200,11 @@ def test_fused_sigmoid_gating_delta_rule_update_spec(
 
 
 @pytest.mark.skipif(
-    not (current_platform.is_cuda() and current_platform.is_device_capability(60)),
-    reason="The packed Qwen MTP path targets GP100.",
+    not (
+        current_platform.is_cuda()
+        and current_platform.get_device_capability() in ((6, 0), (6, 1))
+    ),
+    reason="requires SM60 or SM61",
 )
 @pytest.mark.parametrize("num_v_heads", [8, 12])
 @pytest.mark.parametrize("has_z_columns", [False, True])

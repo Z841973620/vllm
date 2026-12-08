@@ -1094,7 +1094,7 @@ def unified_attention(
         and not is_batch_invariant
     ):
         if (
-            capability == (6, 0)
+            capability in ((6, 0), (6, 1))
             and 1 < max_seqlen_q <= 4
             and sinks is None
             and has_segment_workspace
@@ -1104,7 +1104,7 @@ def unified_attention(
         # Bound the native prefill paths to validated shapes.
         # Capture metadata can use the full model length as an upper bound.
         if (
-            capability == (6, 0)
+            capability in ((6, 0), (6, 1))
             and 1 <= num_seqs <= 8
             and (num_query_heads, k.shape[1]) in ((4, 544), (6, 800))
             and k.shape[2] == v.shape[2] == 1
@@ -1204,7 +1204,7 @@ def unified_attention(
             softmax_segm_output,
             softmax_segm_max,
             softmax_segm_expsum,
-            capability == (6, 0),
+            capability in ((6, 0), (6, 1)),
         )
         return
 
@@ -1379,7 +1379,7 @@ def _pascal_splitd_attention(
     softmax_segm_output,
     softmax_segm_max,
     softmax_segm_expsum,
-    is_sm60,
+    use_pascal_native,
 ):
     """Paged FP16 attention for Pascal prefill, decode and MTP verification."""
     from vllm.v1.attention.ops.pascal_splitd_attention import (
@@ -1408,7 +1408,7 @@ def _pascal_splitd_attention(
                 segs = 32
         # A single request can reuse unused token rows of the existing workspace.
         one_request = (
-            is_sm60
+            use_pascal_native
             and use_3d
             and num_seqs == 1
             and (num_query_heads, k.shape[1]) in ((4, 544), (6, 800))

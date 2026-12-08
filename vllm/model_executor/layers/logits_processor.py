@@ -97,7 +97,7 @@ class LogitsProcessor(PluggableLayer):
         self.head_dtype = model_config.head_dtype if model_config is not None else None
         self.use_gp100_lm_head = (
             current_platform.is_cuda()
-            and current_platform.is_device_capability(60)
+            and current_platform.get_device_capability() in ((6, 0), (6, 1))
             and not envs.VLLM_BATCH_INVARIANT
             and hasattr(torch.ops._C, "pascal_lm_head")
         )

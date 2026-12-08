@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Compare the GP100 tiled FP32 cuBLAS prefill operator with Pascal split-D.
+"""Compare the Pascal tiled FP32 cuBLAS prefill operator with Pascal split-D.
 
 The default cases reproduce the single-request chunks observed with Qwen3.8-27B
 on four P100s. Select --batch-sizes 2 4 to exercise heterogeneous packed
@@ -186,7 +186,7 @@ def run_case(
         softmax_segm_output=None,
         softmax_segm_max=None,
         softmax_segm_expsum=None,
-        is_sm60=True,
+        use_pascal_native=True,
     )
     native_args = (outputs["native"], q, k, v, table, starts, lengths)
     if batch_size == 1:
@@ -276,8 +276,11 @@ def main():
     from vllm import _custom_ops  # noqa: F401 - load the CUDA operator
     from vllm.platforms import current_platform
 
-    if not current_platform.is_cuda() or not current_platform.is_device_capability(60):
-        parser.error("requires an SM60 GPU")
+    if (
+        not current_platform.is_cuda()
+        or current_platform.get_device_capability() not in ((6, 0), (6, 1))
+    ):
+        parser.error("requires an SM60 or SM61 GPU")
     if not hasattr(torch.ops._C, "pascal_prefill_attention"):
         parser.error("requires a vLLM build with the Pascal prefill operator")
     if any(size > 1 for size in args.batch_sizes) and not hasattr(

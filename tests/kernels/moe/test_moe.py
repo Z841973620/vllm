@@ -791,6 +791,38 @@ def test_fused_moe_wn16(
     torch.testing.assert_close(triton_output, torch_output, atol=2e-2, rtol=0)
 
 
+@pytest.mark.parametrize("m,e", [(1, 16), (4, 16), (32, 64)])
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or current_platform.get_device_capability() != (6, 1),
+    reason="SM61 FP16 WNA16 regression.",
+)
+def test_fused_moe_wn16_sm61_fp16(m: int, e: int, monkeypatch):
+    """Check routed INT4 experts with FP16 I/O and the SM61 accumulator."""
+    set_random_seed(0)
+    calls = []
+    original = fused_moe_module.ops.moe_wna16_gemm
+
+    def native_projection(*args, **kwargs):
+        calls.append(args[0].dtype)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fused_moe_module.ops, "moe_wna16_gemm", native_projection)
+    test_fused_moe_wn16(
+        m=m,
+        n=128,
+        k=2048,
+        e=e,
+        topk=8,
+        ep_size=1,
+        dtype=torch.float16,
+        group_size=128,
+        has_zp=False,
+        weight_bits=4,
+    )
+    assert calls == [torch.float16, torch.float16]
+
+
 MARLIN_MOE_SCENARIOS = [
     # (m, n, k, e, topk, ep_size)
     # N>=256 required for Marlin kernel thread config for MXFP8.

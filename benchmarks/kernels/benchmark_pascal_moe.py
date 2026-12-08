@@ -97,8 +97,8 @@ def main():
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    if torch.cuda.get_device_capability() != (6, 0):
-        parser.error("requires an SM60 GPU")
+    if torch.cuda.get_device_capability() not in ((6, 0), (6, 1)):
+        parser.error("requires an SM60 or SM61 GPU")
     weights = load_weights(args.model, args.rank)
     for m in (1, 2, 4):
         measure(*weights, m, args.repeats)

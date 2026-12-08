@@ -175,8 +175,8 @@ void pascal_mtp_moe(Tensor& output, Tensor input, Tensor w1, Tensor w2,
       "pascal_mtp_moe expects 16-byte aligned weights");
   const torch::stable::accelerator::DeviceGuard guard(device);
   const auto* props = get_device_prop();
-  STD_TORCH_CHECK(props->major == 6 && props->minor == 0,
-                  "pascal_mtp_moe requires SM60");
+  STD_TORCH_CHECK(props->major == 6 && (props->minor == 0 || props->minor == 1),
+                  "pascal_mtp_moe requires SM60 or SM61");
   if (reinterpret_cast<uintptr_t>(input.const_data_ptr()) % 16) {
     input = torch::stable::clone(input);
   }

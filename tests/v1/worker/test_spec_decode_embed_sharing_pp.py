@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import importlib
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -18,6 +19,280 @@ from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
 VOCAB, HIDDEN = 32, 8
+
+
+@pytest.fixture
+def qwen_shared_draft(monkeypatch):
+    from vllm.config import CompilationMode
+    from vllm.model_executor.layers import vocab_parallel_embedding as vocab
+    from vllm.model_executor.model_loader.utils import process_weights_after_loading
+    from vllm.model_executor.models import qwen3_5_mtp as mtp
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    monkeypatch.setattr(vocab, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(vocab, "get_tensor_model_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(eagle_utils, "get_pp_group", _fake_pp(1))
+    monkeypatch.setattr(mtp, "get_pp_group", _fake_pp(1))
+    target = nn.Module()
+    target.model = _inner(vocab.VocabParallelEmbedding(VOCAB, HIDDEN, torch.float16))
+    target.lm_head = vocab.ParallelLMHead(VOCAB, HIDDEN, params_dtype=torch.float16)
+    target.model.embed_tokens.weight.data.fill_(2)
+    target.lm_head.weight.data.fill_(3)
+    text = SimpleNamespace(
+        vocab_size=VOCAB,
+        hidden_size=HIDDEN,
+        num_hidden_layers=1,
+        mtp_num_hidden_layers=1,
+        tie_word_embeddings=False,
+        rms_norm_eps=1e-5,
+    )
+    model_config = SimpleNamespace(
+        hf_text_config=text,
+        hf_config=SimpleNamespace(tie_word_embeddings=False),
+        dtype=torch.float16,
+        quantization=None,
+        word_embeddings_untied_by_checkpoint=False,
+        model_cls=mtp.Qwen3_5MTP,
+    )
+    config = SimpleNamespace(
+        model_config=model_config,
+        quant_config=None,
+        load_config=SimpleNamespace(load_format="auto"),
+        parallel_config=SimpleNamespace(tensor_parallel_size=4),
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
+    )
+    config.speculative_config = SimpleNamespace(
+        method="mtp",
+        draft_model_config=model_config,
+        draft_parallel_config=config.parallel_config,
+        apply_draft_overrides=lambda cfg: cfg,
+    )
+    monkeypatch.setattr(
+        eagle_utils, "get_draft_load_config", lambda cfg: cfg.load_config
+    )
+    monkeypatch.setattr(eagle_utils, "get_pp_safe_draft_load_config", lambda cfg: cfg)
+    monkeypatch.setattr(eagle_utils, "get_model_cls", lambda cfg: cfg.model_cls)
+    allocations = []
+
+    def embedding(*args, **kwargs):
+        allocations.append("embed")
+        return vocab.VocabParallelEmbedding(*args, **kwargs)
+
+    def head(*args, **kwargs):
+        allocations.append("head")
+        kwargs["quant_config"] = None
+        return vocab.ParallelLMHead(*args, **kwargs)
+
+    monkeypatch.setattr(mtp, "VocabParallelEmbedding", embedding)
+    monkeypatch.setattr(mtp, "ParallelLMHead", head)
+    monkeypatch.setattr(mtp, "ColumnParallelLinear", lambda a, b, **_: nn.Linear(a, b))
+    monkeypatch.setattr(mtp, "Qwen3_5DecoderLayer", lambda *_, **__: nn.Linear(1, 1))
+    monkeypatch.setattr(mtp, "Qwen3_5RMSNorm", lambda *_, **__: nn.Identity())
+    monkeypatch.setattr(mtp, "LogitsProcessor", lambda *_: nn.Identity())
+    monkeypatch.setattr(
+        mtp, "is_model_fused_shared_expert_compatible", lambda *_: False
+    )
+    monkeypatch.setattr(mtp.Qwen3_5MoeMTP, "set_moe_parameters", lambda _: None)
+    processed = Mock()
+    monkeypatch.setattr(
+        vocab.UnquantizedEmbeddingMethod,
+        "process_weights_after_loading",
+        lambda _, layer: processed(layer),
+    )
+    copied = Mock(wraps=vocab.copy_weight_)
+    monkeypatch.setattr(vocab, "copy_weight_", copied)
+
+    def construct():
+        with set_default_torch_dtype(torch.float16):
+            return model_config.model_cls(vllm_config=config)
+
+    def load(*, vllm_config, model_config):
+        draft = construct()
+        assert isinstance(draft.model.embed_tokens, PPMissingLayer)
+        assert isinstance(draft.lm_head, PPMissingLayer)
+        draft.load_weights(
+            [
+                ("mtp.fc.weight", torch.ones(HIDDEN, HIDDEN * 2)),
+                (
+                    "model.language_model.embed_tokens.weight",
+                    torch.zeros(VOCAB, HIDDEN),
+                ),
+                ("lm_head.weight", torch.zeros(VOCAB, HIDDEN)),
+            ]
+        )
+        # Exercise the real post-load traversal while target modules stay outside it.
+        process_weights_after_loading(draft, model_config, torch.device("cpu"))
+        return draft
+
+    monkeypatch.setattr(eagle_utils, "get_model", load)
+    return SimpleNamespace(
+        config=config,
+        target=target,
+        mtp=mtp,
+        allocations=allocations,
+        construct=construct,
+        processed=processed,
+        copied=copied,
+    )
+
+
+def _qwen_ct_config(ignore_head=True):
+    from vllm.model_executor.layers.quantization.compressed_tensors import (
+        compressed_tensors as ct,
+    )
+
+    return ct.CompressedTensorsConfig.from_config(
+        {
+            "format": "pack-quantized",
+            "ignore": ["lm_head"] if ignore_head else [],
+            "config_groups": {
+                "group_0": {
+                    "targets": ["lm_head"],
+                    "format": "pack-quantized",
+                    "weights": {
+                        "num_bits": 4,
+                        "type": "int",
+                        "strategy": "group",
+                        "group_size": 128,
+                        "symmetric": True,
+                        "dynamic": False,
+                    },
+                }
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize("quantization", ["none", "auto_gptq", "compressed-tensors"])
+@pytest.mark.parametrize(
+    "model_type", ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"]
+)
+def test_qwen_mtp_defers_shared_allocations_until_target_attachment(
+    qwen_shared_draft, model_type, quantization
+):
+    from transformers import PreTrainedConfig
+
+    from vllm.config.speculative import SpeculativeConfig
+
+    case = qwen_shared_draft
+    if quantization == "compressed-tensors":
+        case.config.quant_config = _qwen_ct_config()
+    elif quantization == "auto_gptq":
+        from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
+
+        case.config.quant_config = AutoGPTQConfig.from_config(
+            {
+                "bits": 4,
+                "group_size": 128,
+                "desc_act": False,
+                "sym": True,
+                "dynamic": {},
+            }
+        )
+    alias = SpeculativeConfig.hf_config_override(
+        PreTrainedConfig(
+            model_type=model_type,
+            architectures=["SomeArch"],
+            mtp_num_hidden_layers=1,
+        )
+    )
+    case.config.model_config.model_cls = getattr(case.mtp, alias.architectures[0])
+    draft = eagle_utils.load_eagle_model(case.target, case.config)
+    assert draft.model.embed_tokens is case.target.model.embed_tokens
+    assert draft.lm_head is case.target.lm_head
+    assert case.allocations == []
+    case.copied.assert_not_called()
+    case.processed.assert_not_called()
+    assert (draft.model.fc.weight == 1).all()
+    assert (draft.model.embed_tokens.weight == 2).all()
+    assert (draft.lm_head.weight == 3).all()
+    assert not hasattr(case.target.lm_head, "scheme")
+    assert not isinstance(draft.model.embed_tokens, PPMissingLayer)
+    assert not isinstance(draft.lm_head, PPMissingLayer)
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        "pp",
+        "method",
+        "class",
+        "own_embed",
+        "own_head",
+        "dtype",
+        "tp",
+        "draft_tp",
+        "vocab",
+        "quantized_head",
+        "quant_config",
+        "ct_head",
+        "missing_head",
+        "meta",
+        "loader",
+    ],
+)
+def test_qwen_mtp_unsupported_sharing_keeps_normal_allocation(
+    monkeypatch, qwen_shared_draft, mismatch
+):
+    case = qwen_shared_draft
+    cfg, target = case.config, case.target
+    if mismatch == "pp":
+        monkeypatch.setattr(eagle_utils, "get_pp_group", _fake_pp(2))
+    elif mismatch == "method":
+        cfg.speculative_config.method = "eagle3"
+    elif mismatch == "class":
+        monkeypatch.setattr(eagle_utils, "get_model_cls", lambda _: nn.Module)
+    elif mismatch in ("own_embed", "own_head"):
+        flag = "has_own_embed_tokens" if mismatch == "own_embed" else "has_own_lm_head"
+        monkeypatch.setattr(case.mtp.Qwen3_5MTP, flag, True, raising=False)
+    elif mismatch == "dtype":
+        target.lm_head.weight.data = target.lm_head.weight.float()
+    elif mismatch == "tp":
+        target.lm_head.tp_size = 2
+    elif mismatch == "draft_tp":
+        cfg.speculative_config.draft_parallel_config = SimpleNamespace(
+            tensor_parallel_size=2
+        )
+    elif mismatch == "vocab":
+        target.lm_head.num_embeddings += 1
+    elif mismatch == "quantized_head":
+        target.lm_head.quant_method = object()
+    elif mismatch == "quant_config":
+        cfg.quant_config = SimpleNamespace(get_name=lambda: "unsupported")
+    elif mismatch == "ct_head":
+        cfg.quant_config = _qwen_ct_config(ignore_head=False)
+    elif mismatch == "missing_head":
+        target.lm_head = PPMissingLayer()
+    elif mismatch == "meta":
+        target.lm_head.weight = nn.Parameter(
+            torch.empty_like(target.lm_head.weight, device="meta")
+        )
+    elif mismatch == "loader":
+        cfg.load_config.load_format = "sharded_state"
+    with eagle_utils._qwen_mtp_shared_weight_scope(target, cfg):
+        draft = case.construct()
+    assert case.allocations == ["embed", "head"]
+    assert not draft.is_unused_checkpoint_weight("lm_head.weight")
+    assert not draft.is_unused_checkpoint_weight("model.embed_tokens.weight")
+    assert not hasattr(target.lm_head, "scheme")
+
+
+def test_qwen_mtp_load_failure_restores_standalone_construction(
+    monkeypatch, qwen_shared_draft
+):
+    case = qwen_shared_draft
+
+    def fail(**_):
+        assert isinstance(case.construct().lm_head, PPMissingLayer)
+        raise RuntimeError("injected draft load failure")
+
+    monkeypatch.setattr(eagle_utils, "get_model", fail)
+    with pytest.raises(RuntimeError, match="injected draft load failure"):
+        eagle_utils.load_eagle_model(case.target, case.config)
+    assert case.allocations == []
+    standalone = case.construct()
+    assert case.allocations == ["embed", "head"]
+    assert not standalone.is_unused_checkpoint_weight("lm_head.weight")
 
 
 def _fake_pp(world_size: int, is_last_rank: bool = True):

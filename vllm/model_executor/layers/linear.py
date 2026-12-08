@@ -277,7 +277,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 and weight.is_cuda
                 and weight.dtype == torch.float16
                 and weight.is_contiguous()
-                and current_platform.is_device_capability(60, weight.get_device())
+                and current_platform.get_device_capability(weight.get_device())
+                in ((6, 0), (6, 1))
             ):
                 self._gemm_impl = _gp100_unquantized_gemm
 

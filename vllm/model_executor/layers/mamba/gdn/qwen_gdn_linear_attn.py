@@ -635,7 +635,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         self.use_gp100_packed_spec_update = (
             current_platform.is_cuda()
-            and current_platform.is_device_capability(60)
+            and current_platform.get_device_capability() in ((6, 0), (6, 1))
             and self.speculative_config is not None
             and not self.gqa_interleaved_layout
             and vllm_config.model_config.dtype == torch.float16

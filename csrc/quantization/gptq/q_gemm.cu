@@ -124,6 +124,27 @@ typedef void (*fp_gemm_half_q_half_gptq_kernel)(const half*, const uint32_t*,
                                                 const int, const int,
                                                 const bool);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+__forceinline__ __device__ float dot4_8_sm61(uint32_t packed, int zero,
+                                             const half* input) {
+  // ExLlama packs even nibbles in bits 0..15, odd nibbles in bits 16..31.
+  // Keep activation/weight storage unchanged; GP10x computes in FP32.
+  float even = 0.0f, odd = 0.0f;
+  const auto* pairs = reinterpret_cast<const half2*>(input);
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 x = __half22float2(pairs[i]);
+    const float w0 =
+        static_cast<float>(static_cast<int>((packed >> (4 * i)) & 15) - zero);
+    const float w1 = static_cast<float>(
+        static_cast<int>((packed >> (16 + 4 * i)) & 15) - zero);
+    even = fmaf(w0, x.x, even);
+    odd = fmaf(w1, x.y, odd);
+  }
+  return even + odd;
+}
+#endif
+
 template <bool first_block, int m_count>
 __global__ void gemm_half_q_half_gptq_4bit_kernel(
     const half* __restrict__ a, const uint32_t* __restrict__ b_q_weight,
@@ -182,14 +203,18 @@ __global__ void gemm_half_q_half_gptq_4bit_kernel(
   // Initial group
   int zeros[4];
   float scales[4];
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 610
   half2 z1z16[4][2];
   half2 y1y16[4][2];
+#endif
   b_gptq_qzeros_.item4(zeros, group, n);
   b_gptq_scales_.item4_f(scales, group, n);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 610
   dequant_4bit_8_prep_zero(zeros[0] + zero_offset, z1z16[0], y1y16[0]);
   dequant_4bit_8_prep_zero(zeros[1] + zero_offset, z1z16[1], y1y16[1]);
   dequant_4bit_8_prep_zero(zeros[2] + zero_offset, z1z16[2], y1y16[2]);
   dequant_4bit_8_prep_zero(zeros[3] + zero_offset, z1z16[3], y1y16[3]);
+#endif
 
   // Column result
   float block_c[m_count][4] = {};
@@ -202,14 +227,34 @@ __global__ void gemm_half_q_half_gptq_4bit_kernel(
       nextgroup += groupsize;
       b_gptq_qzeros_.item4(zeros, group, n);
       b_gptq_scales_.item4_f(scales, group, n);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 610
       dequant_4bit_8_prep_zero(zeros[0] + zero_offset, z1z16[0], y1y16[0]);
       dequant_4bit_8_prep_zero(zeros[1] + zero_offset, z1z16[1], y1y16[1]);
       dequant_4bit_8_prep_zero(zeros[2] + zero_offset, z1z16[2], y1y16[2]);
       dequant_4bit_8_prep_zero(zeros[3] + zero_offset, z1z16[3], y1y16[3]);
+#endif
     }
 
 #pragma unroll
     for (int j = 0; j < 4; j++) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+      const uint32_t q0 = __ldg(b_ptr);
+      const uint32_t q1 = __ldg(b_ptr + 1);
+      const uint32_t q2 = __ldg(b_ptr + 2);
+      const uint32_t q3 = __ldg(b_ptr + 3);
+  #pragma unroll
+      for (int m = 0; m < m_count; ++m) {
+        const half* x = a_ptr + m * a_stride;
+        block_c[m][0] = fmaf(dot4_8_sm61(q0, zeros[0] + zero_offset, x),
+                             scales[0], block_c[m][0]);
+        block_c[m][1] = fmaf(dot4_8_sm61(q1, zeros[1] + zero_offset, x),
+                             scales[1], block_c[m][1]);
+        block_c[m][2] = fmaf(dot4_8_sm61(q2, zeros[2] + zero_offset, x),
+                             scales[2], block_c[m][2]);
+        block_c[m][3] = fmaf(dot4_8_sm61(q3, zeros[3] + zero_offset, x),
+                             scales[3], block_c[m][3]);
+      }
+#else
       const int4* b_ptr4 = (int4*)b_ptr;
       int4 load_int4 = *b_ptr4;
 
@@ -223,7 +268,7 @@ __global__ void gemm_half_q_half_gptq_4bit_kernel(
       dequant_4bit_8_gptq(load_int4.w, dq[3], z1z16[3], y1y16[3], size_n,
                           false);
 
-#pragma unroll
+  #pragma unroll
       for (int m = 0; m < m_count; m++) {
         block_c[m][0] = fma(dot22_8_f(dq[0], a_ptr + m * a_stride), scales[0],
                             block_c[m][0]);
@@ -234,6 +279,8 @@ __global__ void gemm_half_q_half_gptq_4bit_kernel(
         block_c[m][3] = fma(dot22_8_f(dq[3], a_ptr + m * a_stride), scales[3],
                             block_c[m][3]);
       }
+
+#endif
 
       b_ptr += size_n;
       a_ptr += 8;
@@ -798,6 +845,35 @@ __global__ void reconstruct_exllama_4bit_kernel(
     }
 
     for (int p = 0; p < 4; p++) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+      // Keep ExLlama's shuffled K order and the final FP16 weight rounding,
+      // while avoiding GP10x's low-throughput packed-half arithmetic.
+      const int4 packed = *reinterpret_cast<const int4*>(b_ptr);
+      const uint32_t words[4] = {
+          static_cast<uint32_t>(packed.x), static_cast<uint32_t>(packed.y),
+          static_cast<uint32_t>(packed.z), static_cast<uint32_t>(packed.w)};
+      b_ptr += size_n;
+      float scale[4];
+  #pragma unroll
+      for (int v = 0; v < 4; ++v) {
+        scale[v] = __half2float(__low2half(scales[v]));
+      }
+  #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        half lo[4], hi[4];
+  #pragma unroll
+        for (int v = 0; v < 4; ++v) {
+          const int zero = zeros[v] + zero_offset;
+          const int qlo = static_cast<int>((words[v] >> (4 * j)) & 15) - zero;
+          const int qhi =
+              static_cast<int>((words[v] >> (4 * j + 16)) & 15) - zero;
+          lo[v] = __float2half_rn(__fmul_rn(static_cast<float>(qlo), scale[v]));
+          hi[v] = __float2half_rn(__fmul_rn(static_cast<float>(qhi), scale[v]));
+        }
+        b_.set4(offset_k + lk++, n, lo[0], lo[1], lo[2], lo[3]);
+        b_.set4(offset_k + lk++, n, hi[0], hi[1], hi[2], hi[3]);
+      }
+#else
       half2 dq[4][4];
       const int4* b_ptr4 = (int4*)b_ptr;
       int4 load_int4 = *b_ptr4;
@@ -820,6 +896,7 @@ __global__ void reconstruct_exllama_4bit_kernel(
                 __high2half(dq[1][j]), __high2half(dq[2][j]),
                 __high2half(dq[3][j]));
       }
+#endif
     }
     k += 32;
   }
@@ -1350,6 +1427,23 @@ void gemm_half_q_half_cuda(cublasHandle_t cublas_handle, const half* a,
                        size_k, size_n, groups, use_v2_format, bit);
     }
 
+#if !defined(USE_ROCM)
+    const auto* props = get_device_prop();
+    if (use_exllama && bit == 4 && size_m > MAX_Q_GEMM_ROWS &&
+        props->major == 6 && props->minor == 1) {
+      // GP10x has limited FP16 arithmetic throughput. Preserve FP16 storage
+      // and reconstructed weights, but perform the GEMM arithmetic in FP32.
+      const float alpha = 1.0f, beta = 0.0f;
+      const auto status = cublasGemmEx(
+          cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, size_n, size_m, size_k,
+          &alpha, temp_dq, CUDA_R_16F, size_n, a, CUDA_R_16F, size_k, &beta, c,
+          CUDA_R_16F, size_n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+      STD_TORCH_CHECK(
+          status == CUBLAS_STATUS_SUCCESS,
+          "SM61 GPTQ FP32-compute GEMM failed: ", static_cast<int>(status));
+      return;
+    }
+#endif
     const half alpha = __float2half(1.0f);
     const half beta = __float2half(0.0f);
     cublasHgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, size_n, size_m, size_k,

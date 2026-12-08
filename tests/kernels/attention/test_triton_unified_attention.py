@@ -567,8 +567,8 @@ def test_pascal_paged_fp16_attention(
 
 @pytest.mark.skipif(
     not current_platform.is_cuda()
-    or current_platform.get_device_capability() != (6, 0),
-    reason="requires the SM60 MTP attention backend",
+    or current_platform.get_device_capability() not in ((6, 0), (6, 1)),
+    reason="requires the SM60/61 MTP attention backend",
 )
 @pytest.mark.parametrize(
     "head_size,seq_lens,workspace_rows,window",
@@ -602,8 +602,8 @@ def test_pascal_causal_mtp_segments(
 
 @pytest.mark.skipif(
     not current_platform.is_cuda()
-    or current_platform.get_device_capability() != (6, 0),
-    reason="requires the SM60 MTP attention backend",
+    or current_platform.get_device_capability() not in ((6, 0), (6, 1)),
+    reason="requires the SM60/61 MTP attention backend",
 )
 @pytest.mark.parametrize("heads,page", [(6, 800), (4, 544)])
 def test_pascal_mtp_padded_graph_replay(heads: int, page: int) -> None:
@@ -676,8 +676,8 @@ def test_pascal_mtp_padded_graph_replay(heads: int, page: int) -> None:
 
 @pytest.mark.skipif(
     not current_platform.is_cuda()
-    or current_platform.get_device_capability() != (6, 0),
-    reason="requires SM60 single-request paged attention",
+    or current_platform.get_device_capability() not in ((6, 0), (6, 1)),
+    reason="requires SM60/61 single-request paged attention",
 )
 @pytest.mark.parametrize("query_cap,offset", [(1, 0), (4, 0), (4, 1), (1025, 1)])
 @pytest.mark.parametrize("heads,page", [(6, 800), (4, 544)])
@@ -804,8 +804,8 @@ def test_pascal_single_request_graph_ignores_padded_kv(
 
 @pytest.mark.skipif(
     not current_platform.is_cuda()
-    or current_platform.get_device_capability() != (6, 0),
-    reason="requires SM60 batched prefill",
+    or current_platform.get_device_capability() not in ((6, 0), (6, 1)),
+    reason="requires SM60/61 batched prefill",
 )
 @pytest.mark.parametrize("batch", [2, 4])
 @pytest.mark.parametrize("heads,page", [(6, 800), (4, 544)])
@@ -903,8 +903,8 @@ def test_pascal_batched_prefill_graph_replay(batch: int, heads: int, page: int) 
 
 @pytest.mark.skipif(
     not current_platform.is_cuda()
-    or current_platform.get_device_capability() != (6, 0),
-    reason="requires the SM60 prefill operator",
+    or current_platform.get_device_capability() not in ((6, 0), (6, 1)),
+    reason="requires the SM60/61 prefill operator",
 )
 @pytest.mark.parametrize("heads,page", [(6, 800), (4, 544)])
 def test_pascal_prefill_operator_metadata(heads: int, page: int) -> None:
@@ -946,8 +946,8 @@ def test_pascal_prefill_operator_metadata(heads: int, page: int) -> None:
 
 @pytest.mark.skipif(
     not current_platform.is_cuda()
-    or current_platform.get_device_capability() != (6, 0),
-    reason="requires SM60 prefill routing",
+    or current_platform.get_device_capability() not in ((6, 0), (6, 1)),
+    reason="requires SM60/61 prefill routing",
 )
 @pytest.mark.parametrize("heads,page", [(4, 800), (6, 544)])
 def test_pascal_prefill_unvalidated_head_page_pair_falls_back(
@@ -1444,3 +1444,173 @@ def test_softcap_does_not_overflow_on_large_scores() -> None:
     ref = soft_cap * torch.tanh(scores / soft_cap)
     assert torch.isfinite(out).all(), out
     torch.testing.assert_close(out, ref, atol=1e-3, rtol=1e-3)
+
+
+def _make_pascal_scratch_builder(
+    capability,
+    heads=6,
+    page=800,
+    kv_heads=1,
+    dim=256,
+    max_seqs=1,
+    capture_sizes=(1, 2, 4, 8),
+    device="cpu",
+):
+    from types import SimpleNamespace
+
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.attention.backends import triton_attn
+
+    model = SimpleNamespace(
+        get_num_attention_heads=lambda _: heads,
+        get_num_kv_heads=lambda _: kv_heads,
+        get_head_size=lambda: dim,
+        rswa_window=None,
+    )
+    config = SimpleNamespace(
+        model_config=model,
+        parallel_config=None,
+        scheduler_config=SimpleNamespace(max_num_seqs=max_seqs),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            cudagraph_capture_sizes=list(capture_sizes),
+        ),
+        speculative_config=None,
+    )
+    platform = SimpleNamespace(
+        is_cuda=lambda: capability is not None,
+        get_device_capability=lambda: capability,
+        is_device_capability=lambda cap: cap == capability,
+    )
+    with (
+        patch.object(triton_attn, "current_platform", platform),
+        patch.object(
+            triton_attn, "get_num_attention_heads_from_layers", return_value=0
+        ),
+    ):
+        builder = triton_attn.TritonAttentionMetadataBuilder(
+            SimpleNamespace(block_size=page), [], config, torch.device(device)
+        )
+    return builder, config
+
+
+@pytest.mark.parametrize(
+    "capability,heads,page,kv_heads,dim,max_seqs,capture_max,rows",
+    [
+        ((6, 0), 6, 800, 1, 256, 1, 8, 32),
+        ((6, 1), 6, 800, 1, 256, 1, 8, 32),
+        ((6, 0), 4, 544, 1, 256, 1, 8, 32),
+        ((6, 1), 4, 544, 1, 256, 1, 8, 32),
+        ((6, 2), 6, 800, 1, 256, 1, 8, 8),
+        ((7, 5), 6, 800, 1, 256, 1, 8, 8),
+        (None, 6, 800, 1, 256, 1, 8, 8),
+        ((6, 1), 6, 800, 2, 256, 1, 8, 8),
+        ((6, 1), 6, 800, 1, 128, 1, 8, 8),
+        ((6, 1), 6, 544, 1, 256, 1, 8, 8),
+        ((6, 1), 4, 800, 1, 256, 1, 8, 8),
+        ((6, 1), 8, 800, 1, 256, 1, 8, 8),
+        ((6, 1), 6, 800, 1, 256, 2, 8, 8),
+        ((6, 1), 6, 800, 1, 256, 4, 8, 8),
+        ((6, 0), 6, 800, 1, 256, 4, 8, 8),
+        ((6, 1), 6, 800, 1, 256, 1, 64, 64),
+    ],
+)
+def test_pascal_c1_mtp_scratch_preserves_dispatch(
+    capability, heads, page, kv_heads, dim, max_seqs, capture_max, rows
+):
+    """Provision Q4 native scratch without widening multi-request dispatch."""
+    sizes = (1, 2, 4, capture_max)
+    builder, config = _make_pascal_scratch_builder(
+        capability, heads, page, kv_heads, dim, max_seqs, sizes
+    )
+    assert builder.seq_threshold_3D == capture_max
+    assert config.compilation_config.cudagraph_capture_sizes == list(sizes)
+    assert config.scheduler_config.max_num_seqs == max_seqs
+    assert builder.num_par_softmax_segments == 16
+    assert builder.softmax_segm_output.shape == (rows, heads, 16, dim)
+    assert builder.softmax_segm_max.shape == (rows, heads, 16)
+    for tensor in (
+        builder.softmax_segm_output,
+        builder.softmax_segm_max,
+        builder.softmax_segm_expsum,
+    ):
+        assert tensor.device.type == "cpu"
+        assert tensor.dtype == torch.float32 and tensor.is_contiguous()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or current_platform.get_device_capability() not in ((6, 0), (6, 1)),
+    reason="requires SM60/61 single-request MTP attention",
+)
+@pytest.mark.parametrize("heads,page", [(6, 800), (4, 544)])
+def test_pascal_c1_mtp_small_capture_native_graph(heads, page):
+    """Use production builder scratch for native Q4 and dynamic graph replay."""
+    device = torch.device("cuda")
+    builder, _ = _make_pascal_scratch_builder(
+        current_platform.get_device_capability(), heads, page, device=device
+    )
+    assert builder.seq_threshold_3D == 8
+    assert builder.softmax_segm_output.shape[0] == 32
+    set_random_seed(617)
+    q = torch.randn(4, heads, 256, device=device, dtype=torch.float16)
+    cache = torch.randn(3, page, 1, 512, device=device, dtype=torch.float16)
+    k, v = cache.split(256, dim=-1)
+    table = torch.tensor([[2, 0, 1]], dtype=torch.int32, device=device)
+    starts = torch.tensor([0, 4], dtype=torch.int32, device=device)
+    lengths = torch.ones(1, dtype=torch.int32, device=device)
+    out = torch.empty_like(q)
+    kwargs = dict(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=starts,
+        max_seqlen_q=4,
+        seqused_k=lengths,
+        max_seqlen_k=2 * page + 1,
+        softmax_scale=256**-0.5,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=table,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        seq_threshold_3D=builder.seq_threshold_3D,
+        num_par_softmax_segments=builder.num_par_softmax_segments,
+        softmax_segm_output=builder.softmax_segm_output,
+        softmax_segm_max=builder.softmax_segm_max,
+        softmax_segm_expsum=builder.softmax_segm_expsum,
+    )
+    op = torch.ops._C.pascal_mtp_attention
+    with patch.object(torch.ops._C, "pascal_mtp_attention", wraps=op) as native:
+        unified_attention(**kwargs)
+        native.assert_called()
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        unified_attention(**kwargs)
+    original = cache.clone()
+    for count, length in [(0, 0), (4, 1), (4, 2 * page + 1), (2, page + 3)]:
+        cache.copy_(original)
+        table.copy_(table.roll(1, dims=1))
+        if length % page:
+            cache[table[0, length // page].long(), length % page :].fill_(float("nan"))
+        starts[1] = count
+        lengths.fill_(length)
+        out.fill_(17)
+        graph.replay()
+        if count:
+            keys = k[table[0].long()].reshape(-1, 256)[:length].float()
+            values = v[table[0].long()].reshape(-1, 256)[:length].float()
+            scores = (q[:count].float() @ keys.T) * 256**-0.5
+            visible = length - count + torch.arange(count, device=device)[:, None, None]
+            probs = scores.masked_fill(
+                torch.arange(length, device=device) > visible, -torch.inf
+            ).softmax(-1)
+            reference = probs.nan_to_num() @ values
+            torch.testing.assert_close(
+                out[:count].float(), reference, atol=2e-4, rtol=0.01
+            )
+        assert (out[count:] == 17).all().item()

@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from contextlib import AbstractContextManager, nullcontext
+from copy import copy, deepcopy
+
 import torch
 import torch.nn as nn
 
@@ -7,7 +10,7 @@ from vllm.config import VllmConfig, replace
 from vllm.distributed.parallel_state import get_pp_group
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.model_loader import get_model
-from vllm.model_executor.model_loader.utils import get_draft_load_config
+from vllm.model_executor.model_loader.utils import get_draft_load_config, get_model_cls
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.v1.worker.gpu.spec_decode.utils import get_pp_safe_draft_load_config
 
@@ -74,6 +77,104 @@ def maybe_share_target_embed(
         draft_inner.embed_tokens = target_embed
 
 
+def _qwen_mtp_shared_weight_scope(
+    target_model: nn.Module, vllm_config: VllmConfig
+) -> AbstractContextManager:
+    spec = vllm_config.speculative_config
+    if (
+        spec is None
+        or getattr(spec, "method", None) != "mtp"
+        or (get_pp_group().world_size != 1)
+    ):
+        return nullcontext()
+    if vllm_config.load_config.load_format not in ("auto", "safetensors"):
+        return nullcontext()
+
+    from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
+    from vllm.model_executor.layers.quantization.compressed_tensors import (
+        compressed_tensors as ct,
+    )
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        UnquantizedEmbeddingMethod,
+        VocabParallelEmbedding,
+        pad_vocab_size,
+    )
+    from vllm.model_executor.models.qwen3_5_mtp import (
+        Qwen3_5MoeMTP,
+        Qwen3_5MTP,
+        defer_target_shared_weights,
+    )
+
+    draft_config = spec.draft_model_config
+    cls = get_model_cls(draft_config)
+    if cls not in (Qwen3_5MTP, Qwen3_5MoeMTP) or any(
+        getattr(cls, flag, False)
+        for flag in ("has_own_embed_tokens", "has_own_lm_head")
+    ):
+        return nullcontext()
+    language = (
+        target_model.get_language_model()
+        if hasattr(target_model, "get_language_model")
+        else target_model
+    )
+    embed = getattr(getattr(language, "model", None), "embed_tokens", None)
+    head = get_target_lm_head(target_model, language)
+    if type(embed) is not VocabParallelEmbedding or type(head) is not ParallelLMHead:
+        return nullcontext()
+
+    quant = vllm_config.quant_config
+    if quant is not None:
+        if type(quant) not in (AutoGPTQConfig, ct.CompressedTensorsConfig):
+            return nullcontext()
+        # CT dispatch can attach a scheme to the layer. Probe metadata only,
+        # and keep its scheme-map normalization away from the target config.
+        probe = copy(head)
+        probe._parameters, probe._buffers, probe._modules = {}, {}, {}
+        quant = deepcopy(quant)
+        if isinstance(quant, AutoGPTQConfig) and quant.lm_head_quantized:
+            return nullcontext()
+        if (
+            isinstance(quant, ct.CompressedTensorsConfig)
+            and quant.get_scheme_dict(probe, "lm_head") is not None
+        ):
+            return nullcontext()
+        method = quant.get_quant_method(probe, "lm_head")
+        if method is not None and not isinstance(method, UnquantizedEmbeddingMethod):
+            return nullcontext()
+
+    text = draft_config.hf_text_config
+    target_text = vllm_config.model_config.hf_text_config
+    tp = vllm_config.parallel_config.tensor_parallel_size
+    draft_parallel = spec.draft_parallel_config
+    if (
+        draft_parallel is None
+        or draft_parallel.tensor_parallel_size != tp
+        or (text.vocab_size, text.hidden_size)
+        != (target_text.vocab_size, target_text.hidden_size)
+        or draft_config.dtype != vllm_config.model_config.dtype
+        or pad_vocab_size(text.vocab_size) % tp
+    ):
+        return nullcontext()
+    shape = (pad_vocab_size(text.vocab_size) // tp, text.hidden_size)
+    for module in (embed, head):
+        if (
+            not isinstance(module.quant_method, UnquantizedEmbeddingMethod)
+            or module.tp_size != tp
+            or module.tp_rank != embed.tp_rank
+            or module.num_embeddings != text.vocab_size
+            or module.org_vocab_size != text.vocab_size
+            or module.weight.shape != shape
+            or module.weight.dtype != draft_config.dtype
+            or module.weight.is_meta
+            or not module.weight.is_contiguous()
+            or module.weight.device != embed.weight.device
+        ):
+            return nullcontext()
+    # Keep target modules outside the draft loader's copy/post-process traversal.
+    return defer_target_shared_weights(vllm_config)
+
+
 def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
     from vllm.compilation.backends import set_model_tag
 
@@ -86,7 +187,10 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
     )
     if draft_load_config is not vllm_config.load_config:
         vllm_config = replace(vllm_config, load_config=draft_load_config)
-    with set_model_tag("eagle_head"):
+    with (
+        set_model_tag("eagle_head"),
+        _qwen_mtp_shared_weight_scope(target_model, vllm_config),
+    ):
         eagle_model = get_model(
             vllm_config=vllm_config, model_config=draft_model_config
         )
