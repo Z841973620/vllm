@@ -1,19 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import mmap
+import os
 from dataclasses import dataclass
 from functools import partial
 from itertools import accumulate
-from types import SimpleNamespace
-import mmap
-import os
 from pathlib import Path
-from safetensors import safe_open
-from safetensors.torch import load, load_file, save_file
-import vllm.models.qwen4_exp.nvidia.ngram_embedding as nvidia_ngram_embedding_module
+from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors import safe_open
+from safetensors.torch import load, load_file, save_file
 from torch import nn
 from torch.nn import functional as F
 from transformers import Qwen4ExpTextConfig
@@ -21,6 +20,7 @@ from transformers import Qwen4ExpTextConfig
 import vllm.model_executor.layers.vocab_parallel_embedding as embedding_module
 import vllm.model_executor.parameter as parameter_module
 import vllm.models.qwen4_exp.common.ngram_embedding as ngram_embedding_module
+import vllm.models.qwen4_exp.nvidia.ngram_embedding as nvidia_ngram_embedding_module
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.config.compilation import CUDAGraphMode
@@ -50,8 +50,8 @@ from vllm.models.qwen4_exp.common.ple import (
 from vllm.models.qwen4_exp.nvidia.ngram_embedding import (
     Qwen4ExpNGramEmbedding,
     Qwen4ExpPLEDeviceEmbedding,
-    Qwen4ExpPLEFileGatherEmbedding,
     Qwen4ExpPLEEmbeddingMethod,
+    Qwen4ExpPLEFileGatherEmbedding,
     Qwen4ExpPLEFp8EmbeddingMethod,
     Qwen4ExpPLENvFp4EmbeddingMethod,
     Qwen4ExpPLEPinnedHostEmbedding,
@@ -919,6 +919,9 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
         parameter_module, "get_tensor_model_parallel_world_size", lambda: 1
     )
 
+    torch.cuda.init()  # host_memory_stats() is empty before CUDA init
+    # Requests torch's pinned allocator has served, cache hits included.
+    pinned_before = torch.cuda.host_memory_stats().get("active_requests.allocated", 0)
     with torch.device("cuda:0"):
         embedding_method = (
             Qwen4ExpPLEFp8EmbeddingMethod()
@@ -933,6 +936,7 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
             prefix="test.ple_embedding",
             embedding_method=embedding_method,
         )
+    pinned_after = torch.cuda.host_memory_stats().get("active_requests.allocated", 0)
 
     storage_dtype = torch.float8_e4m3fn if fp8_checkpoint else torch.bfloat16
     loaded_weight = (
@@ -957,6 +961,9 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
     assert copied == 4
     assert embedding.weight.device.type == "cpu"
     assert embedding.weight.is_pinned()
+    if current_platform.is_cuda():
+        # Pinned at its exact size, not through torch's power-of-two allocator.
+        assert pinned_after == pinned_before
     assert output.dtype == storage_dtype
     expected = loaded_weight[input_ids.cpu()].to(device="cuda:0")
     torch.testing.assert_close(output.float(), expected.float(), rtol=0, atol=0)
@@ -1410,7 +1417,6 @@ def test_file_gather_forward_reads_staging_without_host_work(
     assert torch.all(staging.view(torch.uint8) == 0xFF)
     assert output.data_ptr() == staging.data_ptr()
     assert output.shape == (6, 4)
-
 
 
 def test_dilated_ple_spec_state_rolls_back_before_next_forward() -> None:
