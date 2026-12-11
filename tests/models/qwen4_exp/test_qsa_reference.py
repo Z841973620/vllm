@@ -45,9 +45,9 @@ requires_qsa_metadata_kernels = pytest.mark.skipif(
     not current_platform.is_cuda_alike() or not HAS_TRITON,
     reason="QSA metadata kernels require CUDA or ROCm and Triton",
 )
-requires_sm89 = pytest.mark.skipif(
-    not current_platform.has_device_capability(89),
-    reason="NVFP4 scales need SM89+",
+requires_sm80 = pytest.mark.skipif(
+    not current_platform.has_device_capability(80),
+    reason="NVFP4 QSA requires SM80+",
 )
 # Thor (11, 0) is of the logical SM100 family: FlashInfer's PrimTS decode lists it.
 requires_primts_nvfp4 = pytest.mark.skipif(
@@ -393,9 +393,14 @@ def _qsa_sparse_paged_attention_reference(
 
 
 @requires_qsa_kernels
-@requires_sm89
-def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
+@requires_sm80
+@pytest.mark.parametrize("force_software", [False, True])
+def test_qsa_nvfp4_paged_cache_matches_reference(monkeypatch, force_software) -> None:
     """Compare written cache bytes with independent QAT quantization."""
+    if force_software:
+        if not current_platform.supports_fp8():
+            pytest.skip("This GPU already uses the software scale conversion")
+        monkeypatch.setattr(current_platform, "supports_fp8", lambda: False)
     device = torch.device("cuda")
     gen = torch.Generator(device=device).manual_seed(13)
     page_size, head_dim, num_heads = 16, 64, 2
@@ -416,6 +421,10 @@ def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
     )
     key[0, 1, 0] = torch.nan
     value[0, 1, 16] = torch.inf
+    # Halfway scales: subnormal ties, promotion to normal, and a normal tie.
+    key[1, 0] = torch.tensor(
+        [9 / 512, 15 / 512, 45 / 512, 6.375], device=device
+    ).repeat_interleave(16)
 
     for x, packed in ((key, packed_k), (value, packed_v)):
         qsa_nvfp4_ops.qsa_store_nvfp4_cache(packed, slots, x)
@@ -491,7 +500,10 @@ def nvfp4_reader_inputs():
             block_topk=4,
             compress_ratio=4,
             device=k.device,
-        ),
+        )
+        # Only PrimTS readers need this workspace. Sizing it requires clusters.
+        if current_platform.is_device_capability_family(100)
+        else 0,
         dtype=torch.uint8,
         device=k.device,
     )
@@ -2656,13 +2668,12 @@ def _nvfp4_paged_backend() -> str | None:
 
 requires_nvfp4_paged_backend = pytest.mark.skipif(
     _nvfp4_paged_backend() is None,
-    reason="NVFP4 QSA paged attention requires FlashInfer's SM89-SM90 default "
+    reason="NVFP4 QSA paged attention requires FlashInfer's SM80-SM90 default "
     "backend or its SM12x Cake backend",
 )
 
 
 @requires_qsa_kernels
-@requires_sm89
 @requires_nvfp4_paged_backend
 def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
     """Verify FlashInfer qsa_sparse_paged_attention NVFP4 path matches reference."""
@@ -2688,7 +2699,6 @@ def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
 
 
 @requires_qsa_kernels
-@requires_sm89
 @pytest.mark.skipif(
     _nvfp4_paged_backend() != "cake",
     reason="Requires FlashInfer's SM12x Cake backend",

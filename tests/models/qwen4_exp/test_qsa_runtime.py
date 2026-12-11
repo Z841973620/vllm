@@ -68,6 +68,9 @@ def _cake_jit(arches):
 @pytest.mark.parametrize(
     "capability, arches, backend",
     [
+        ((8, 0), (), "default"),
+        ((8, 6), (), "default"),
+        ((8, 7), (), "default"),
         ((8, 9), (), "default"),
         ((9, 0), (), "default"),
         ((10, 0), (), None),
@@ -99,7 +102,10 @@ def test_nvfp4_paged_backend_without_the_cake_package(monkeypatch):
 @pytest.mark.parametrize(
     "capability, primts, arches, backend",
     [
-        ((8, 0), False, (), None),
+        ((7, 5), False, (), None),
+        ((8, 0), False, (), "default"),
+        ((8, 6), False, (), "default"),
+        ((8, 7), False, (), "default"),
         ((8, 9), False, (), "default"),
         ((9, 0), False, (), "default"),
         ((10, 0), True, (), None),
@@ -112,7 +118,7 @@ def test_nvfp4_paged_backend_without_the_cake_package(monkeypatch):
 def test_nvfp4_gate_admits_the_devices_a_backend_serves(
     monkeypatch, capability, primts, arches, backend
 ):
-    """SM89-90 (the default kernel), the SM100 family with Thor (PrimTS) and the
+    """SM80-90 (the default kernel), the SM100 family with Thor (PrimTS) and the
     capabilities Cake exports a library for pass; nothing else does."""
     # model.py and qsa.py import each other: the model has to be entered first.
     import vllm.models.qwen4_exp.nvidia.model  # noqa: F401

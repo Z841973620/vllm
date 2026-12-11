@@ -292,7 +292,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         if self.is_nvfp4 and cm.num_actual_tokens:
             spec = cast(AttentionSpec, self.kv_cache_spec)
             is_prefill = cm.max_query_len > self.max_decode_query_len
-            # SM100 (Thor included) runs PrimTS; SM89-90 use FlashInfer's default
+            # SM100 (Thor included) runs PrimTS; SM80-90 use FlashInfer's default
             # paged kernel and SM12x its Cake backend.
             if not current_platform.is_device_capability_family(100):
                 return metadata
@@ -440,7 +440,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSANvidiaMetadata]):
             # FlashInfer's paged backends for its exact capability.
             primts = current_platform.is_device_capability_family(100)
             self.nvfp4_paged_backend = None if primts else qsa_nvfp4_paged_backend(cap)
-            if cap is None or cap < (8, 9) or not (primts or self.nvfp4_paged_backend):
+            if cap is None or cap < (8, 0) or not (primts or self.nvfp4_paged_backend):
                 raise NotImplementedError(f"QSA NVFP4 is not supported on {cap}")
             validate_qsa_nvfp4_runtime()
         self.cache_head_size = (
@@ -885,14 +885,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
-        # them take the separate kernels. The fused writer receives an fp8
-        # pointer, which Triton cannot lower below sm_89.
+        # them take the separate kernels. Only FP8 caches need native fp8
+        # pointers. NVFP4 stores scale bytes in software below SM89.
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
             and (
-                self.kv_cache_torch_dtype != torch.uint8
-                or current_platform.has_device_capability(89)
+                self.kv_cache_dtype not in ("fp8", "fp8_e4m3")
+                or current_platform.supports_fp8()
             )
         )
         # Without a quant config here (BF16, or ModelOpt FP4, which keeps

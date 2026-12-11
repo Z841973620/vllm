@@ -36,9 +36,9 @@ RTOL = 1.6e-2
 ATOL = 1e-2
 MIXED_BATCH = ([260, 259, 138], [1, 1, 37], [8, 8, 8])
 MAIN_HQ, MAIN_HK, MAIN_D, MAIN_PAGE = 6, 2, 256, 16
-requires_sm89 = pytest.mark.skipif(
-    not current_platform.has_device_capability(89),
-    reason="FP8 scales need SM89+",
+requires_sm80 = pytest.mark.skipif(
+    not current_platform.has_device_capability(80),
+    reason="NVFP4 QSA requires SM80+",
 )
 
 
@@ -195,7 +195,7 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
             *MIXED_BATCH,
             True,
             id="text-nvfp4",
-            marks=requires_sm89,
+            marks=requires_sm80,
         ),
         pytest.param(
             True,
@@ -205,7 +205,7 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
             *MIXED_BATCH,
             True,
             id="mrope-nvfp4",
-            marks=requires_sm89,
+            marks=requires_sm80,
         ),
     ],
 )
@@ -223,6 +223,9 @@ def test_qsa_fused_prepare_matches_unfused(
     from flashinfer.norm import gemma_rmsnorm
 
     from vllm.model_executor.layers.rotary_embedding import get_rope
+
+    if indexer_dtype == torch.float8_e4m3fn and not current_platform.supports_fp8():
+        pytest.skip("The FP8 indexer requires SM89+")
 
     device = "cuda"
     rope_params = {
