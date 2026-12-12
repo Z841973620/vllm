@@ -85,7 +85,7 @@ def _add_global_draft_layer_exclusions(
 
 def _remap_checkpoint_local_ignore_paths(
     quant_config: QuantizationConfig | None,
-    root: str,
+    prefix: str,
     start_layer_id: int,
     num_hidden_layers: int,
 ) -> None:
@@ -94,10 +94,12 @@ def _remap_checkpoint_local_ignore_paths(
     Compressed-tensors style ignore lists are written relative to the draft
     checkpoint (``layers.0.attention_conv.kernel_projection``: no root
     prefix, layer ids local to the draft), while the drafter constructs its
-    layers as ``{root}.layers.{start_layer_id + i}`` and the exclusion test
-    matches module paths exactly. Rewrite the paths in place, mirroring the
-    MTP drafters' apply_vllm_mapper remap. Class targets (``Linear``),
-    regex entries (``re:...``), and already-module-style paths pass through.
+    layers as ``maybe_prefix(prefix, f"layers.{start_layer_id + i}")`` and
+    the exclusion test matches module paths exactly. ``prefix`` is this
+    model's own construction prefix (already ``"model"`` under the
+    ForCausalLM wrapper). Rewrite the paths in place, mirroring the MTP
+    drafters' apply_vllm_mapper remap. Class targets (``Linear``), regex
+    entries (``re:...``), and already-module-style paths pass through.
     """
     if quant_config is None:
         return
@@ -114,13 +116,12 @@ def _remap_checkpoint_local_ignore_paths(
         match = _DRAFT_LAYER_PATTERN.match(entry)
         if match is not None and int(match.group(1)) < num_hidden_layers:
             rest = entry[match.end() :]
-            remapped.append(
-                f"{root}.layers.{int(match.group(1)) + start_layer_id}{rest}"
-            )
-        elif entry.startswith(f"{root}."):
+            local = f"layers.{int(match.group(1)) + start_layer_id}"
+            remapped.append(f"{prefix}.{local}{rest}" if prefix else f"{local}{rest}")
+        elif not prefix or entry.startswith(f"{prefix}."):
             remapped.append(entry)
         else:
-            remapped.append(f"{root}.{entry}")
+            remapped.append(f"{prefix}.{entry}")
     setattr(quant_config, "ignore", remapped)  # noqa: B010
 
 
@@ -490,7 +491,7 @@ class DFlashQwen3Model(nn.Module):
         )
         _remap_checkpoint_local_ignore_paths(
             self.quant_config,
-            maybe_prefix(prefix, "model"),
+            prefix,
             start_layer_id,
             self.config.num_hidden_layers,
         )
