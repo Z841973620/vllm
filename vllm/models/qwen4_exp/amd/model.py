@@ -33,10 +33,12 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
     HasInnerState,
     IsHybrid,
     MixtureOfExperts,
     MultiModalEmbeddings,
+    SupportsEagle3,
     SupportsLoRA,
     SupportsMRoPE,
     SupportsPP,
@@ -374,7 +376,7 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
         "deepstack_input_embeds": 0,
     }
 )
-class Qwen4ExpModel(nn.Module):
+class Qwen4ExpModel(nn.Module, EagleModelMixin):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -461,6 +463,23 @@ class Qwen4ExpModel(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def _aux_hidden_stream_mean(
+        self, multi_stream_hidden: torch.Tensor
+    ) -> torch.Tensor:
+        """Reduce a materialized multi-stream HC hidden state to the single
+        stream DFlash/EAGLE3 drafters consume.
+
+        Stream mean over ``hc_count``, matching the fork's deepseek_v4 mhc
+        aux convention. If a drafter was distilled against a different
+        reduction, this is the single place to flip it.
+        """
+        hc_count = self.config.hc_count
+        if hc_count == 1:
+            return multi_stream_hidden
+        return multi_stream_hidden.view(
+            multi_stream_hidden.shape[0], hc_count, -1
+        ).mean(dim=1)
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -470,7 +489,7 @@ class Qwen4ExpModel(nn.Module):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -487,6 +506,8 @@ class Qwen4ExpModel(nn.Module):
         block_output = None
         injection = None
         last_layer = None
+        remote_aux = self.collect_remote_aux_hidden_states(intermediate_tensors)
+        aux_hidden_states: list[torch.Tensor] = []
         for layer_idx, layer in islice(
             enumerate(self.layers), self.start_layer, self.end_layer
         ):
@@ -524,6 +545,19 @@ class Qwen4ExpModel(nn.Module):
                 injection = None
                 hidden_states = hidden_states + deepstack_embed
 
+            if layer_idx + 1 in self.aux_hidden_state_layers:
+                # EAGLE3/DFlash aux state: materialize this boundary's delayed
+                # HC combine on demand, then reduce the multi-stream state to
+                # the single stream the drafter's fc consumes.
+                recon = (
+                    hidden_states
+                    if block_output is None
+                    else layer.mlp_hyper_connection.combine(
+                        hidden_states, block_output, injection
+                    )
+                )
+                aux_hidden_states.append(self._aux_hidden_stream_mean(recon))
+
         if not get_pp_group().is_last_rank:
             # PP transports one tensor, not the delayed HC tuple. Materialize
             # with the HC module that produced the pending injection.
@@ -546,6 +580,9 @@ class Qwen4ExpModel(nn.Module):
             # this tensor is needed by the final mixer regardless).
             num_tokens = multi_hidden.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        aux_hidden_states = remote_aux + aux_hidden_states
+        if aux_hidden_states:
+            return sample_hidden_states, aux_hidden_states
         return sample_hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -595,6 +632,7 @@ class Qwen4ExpModel(nn.Module):
 class Qwen4ExpForCausalLM(
     nn.Module,
     HasInnerState,
+    SupportsEagle3,
     SupportsLoRA,
     SupportsMRoPE,
     SupportsPP,
@@ -828,6 +866,7 @@ class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
 class Qwen4ExpForConditionalGeneration(
     Qwen3_5ForConditionalGeneration,
     HasInnerState,
+    SupportsEagle3,
     Qwen4ExpMixtureOfExperts,
 ):
     """Qwen3-VL vision tower backed by the Qwen4Exp language model."""
