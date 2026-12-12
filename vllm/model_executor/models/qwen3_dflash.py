@@ -83,6 +83,47 @@ def _add_global_draft_layer_exclusions(
             exclusions.append(global_exclusion)
 
 
+def _remap_checkpoint_local_ignore_paths(
+    quant_config: QuantizationConfig | None,
+    root: str,
+    start_layer_id: int,
+    num_hidden_layers: int,
+) -> None:
+    """Point checkpoint-local quant ignore paths at the drafter's modules.
+
+    Compressed-tensors style ignore lists are written relative to the draft
+    checkpoint (``layers.0.attention_conv.kernel_projection``: no root
+    prefix, layer ids local to the draft), while the drafter constructs its
+    layers as ``{root}.layers.{start_layer_id + i}`` and the exclusion test
+    matches module paths exactly. Rewrite the paths in place, mirroring the
+    MTP drafters' apply_vllm_mapper remap. Class targets (``Linear``),
+    regex entries (``re:...``), and already-module-style paths pass through.
+    """
+    if quant_config is None:
+        return
+    if quant_config.get_name() not in ("quark", "compressed-tensors"):
+        return
+    ignore = getattr(quant_config, "ignore", None)
+    if not isinstance(ignore, list):
+        return
+    remapped: list[str] = []
+    for entry in ignore:
+        if not isinstance(entry, str) or "." not in entry or entry.startswith("re:"):
+            remapped.append(entry)
+            continue
+        match = _DRAFT_LAYER_PATTERN.match(entry)
+        if match is not None and int(match.group(1)) < num_hidden_layers:
+            rest = entry[match.end() :]
+            remapped.append(
+                f"{root}.layers.{int(match.group(1)) + start_layer_id}{rest}"
+            )
+        elif entry.startswith(f"{root}."):
+            remapped.append(entry)
+        else:
+            remapped.append(f"{root}.{entry}")
+    setattr(quant_config, "ignore", remapped)  # noqa: B010
+
+
 def _dflash_layer_causal(config: Qwen3Config, layer_idx: int) -> bool:
     """Resolve explicit causality before falling back to legacy layer defaults."""
     is_causal = getattr(config, "is_causal", None)
@@ -446,6 +487,12 @@ class DFlashQwen3Model(nn.Module):
         self.quant_config = get_draft_quant_config(vllm_config)
         _add_global_draft_layer_exclusions(
             self.quant_config, start_layer_id, self.config.num_hidden_layers
+        )
+        _remap_checkpoint_local_ignore_paths(
+            self.quant_config,
+            maybe_prefix(prefix, "model"),
+            start_layer_id,
+            self.config.num_hidden_layers,
         )
 
         drafter_config = getattr(self.config, "eagle_config", {})
