@@ -7,6 +7,7 @@ while keeping per-block content compact, so padding bytes at the end of each pag
 never addressed by the logical view.
 """
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -22,7 +23,11 @@ from tests.v1.attention.utils import (
 )
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, MultipleOf
-from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.core.kv_cache_utils import (
+    KVCacheBlockCopy,
+    get_kv_cache_config_from_groups,
+    get_kv_cache_groups,
+)
 from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -30,8 +35,11 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
     KVCacheLayout,
+    KVCachePageConstraints,
     KVCacheTensor,
+    KVQuantMode,
     MLAAttentionSpec,
+    SlidingWindowSpec,
     SparseCacheRole,
     compute_layout_strides,
 )
@@ -48,6 +56,7 @@ from vllm.v1.worker.utils import (
     copy_kv_cache_blocks_inplace,
     customize_attention_spec,
     map_kv_caches_to_kernel_blocks,
+    prepare_kernel_block_sizes,
 )
 
 
@@ -828,6 +837,199 @@ def test_split_blocks_align_to_kernel_blocks(block_size, page_states):
     spec = customize_attention_spec(group.backend, group.kv_cache_spec)
     spec = spec.copy_with_new_block_size(block_size)
     assert spec.get_block_stride_alignment() == max(page_states * 132, 1)
+
+
+_DRAFT_PAGES = KVCachePageConstraints((16, 32, 64))
+
+
+def _dflash_cache_case(layout, constraints=_DRAFT_PAGES):
+    # A scaled-down version of the 3200-token target, 64-token draft case.
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            block_size=3200,
+            get_resolved_kv_cache_layout=lambda: layout,
+            num_gpu_blocks_override=None,
+            prefix_cache_retention_interval=None,
+            prefix_match_unit=None,
+        ),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
+        model_config=SimpleNamespace(max_model_len=262144),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=4, disable_hybrid_kv_cache_manager=False
+        ),
+        attention_config=SimpleNamespace(
+            hisparse_config=None, use_trtllm_attention=None
+        ),
+        speculative_config=None,
+        kv_transfer_config=None,
+    )
+    target = FullAttentionSpec(
+        block_size=3200, num_kv_heads=1, head_size=192, dtype=torch.uint8
+    )
+    draft = SlidingWindowSpec(
+        block_size=64,
+        num_kv_heads=1,
+        num_head_slots=2,
+        head_size=128,
+        state_content_bytes=72,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.NVFP4,
+        sliding_window=2048,
+        page_interleaving=constraints,
+    )
+    specs = {"target": target, "draft.0": draft, "draft.1": draft}
+    return config, specs
+
+
+def test_draft_page_interleaving_requires_backend_opt_in(monkeypatch):
+    config, specs = _dflash_cache_case(KVCacheLayout.BLNHC, None)
+    draft = specs["draft.0"]
+
+    class Backend(AttentionBackend):
+        @staticmethod
+        def get_supported_kernel_block_sizes(kv_cache_spec=None):
+            return [64]
+
+    class StridedBackend(Backend):
+        @classmethod
+        def get_kv_cache_page_constraints(cls, spec, num_qo_heads, vllm_config):
+            assert num_qo_heads == 4
+            return KVCachePageConstraints((64,))
+
+    def layer(backend, is_draft):
+        return SimpleNamespace(
+            num_heads=4,
+            is_draft_layer=is_draft,
+            get_attn_backend=lambda: backend,
+            get_kv_cache_spec=lambda _: draft,
+        )
+
+    layers = {
+        "target": layer(StridedBackend, False),
+        "draft": layer(StridedBackend, True),
+        "unsupported": layer(Backend, True),
+    }
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    resolved = attn_utils.get_kv_cache_spec(config)
+    assert resolved["draft"].page_interleaving == KVCachePageConstraints((64,))
+    assert resolved["target"].page_interleaving is None
+    assert resolved["unsupported"].page_interleaving is None
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.BLNHC, KVCacheLayout.BLHNC])
+def test_interleaved_dflash_pages(layout):
+    config, specs = _dflash_cache_case(layout)
+    groups = get_kv_cache_groups(config, specs)
+    packed = groups[1].kv_cache_spec.first_spec
+    assert packed.block_size == 3200
+    assert packed.max_admission_blocks_per_request(16384, 262144) == 7
+    stride = specs["target"].page_size_bytes
+    plan = get_kv_cache_config_from_groups(config, groups, 4 * stride)
+    sizes = prepare_kernel_block_sizes(plan, [[], []])
+    assert sizes == [3200, 64]
+    caches = allocate_kv_cache(plan, torch.device("cpu"), layout, sizes)
+    x, y = caches["draft.0"], caches["draft.1"]
+    assert x.shape == y.shape == (200, 2, 64, 72)
+    assert x.stride(0) == y.stride(0) == stride // 50
+    assert y.data_ptr() - x.data_ptr() == specs["draft.0"].page_size_bytes
+
+    backend = SimpleNamespace(
+        get_builder_cls=lambda: _TableBuilder,
+        get_supported_kernel_block_sizes=lambda _: [64],
+    )
+    group = AttentionGroup(backend, groups[1].layer_names, packed, 1)
+    group.create_metadata_builders(config, "cpu", kernel_block_size=sizes[1])
+    assert group.get_metadata_builder().kv_cache_spec.block_size == 64
+    assert map_kv_caches_to_kernel_blocks(caches, [group])["draft.0"] is x
+    table = group.map_to_kernel_block_table(
+        torch.tensor([[0, 2, 1]], dtype=torch.int32)
+    )
+    assert table.tolist() == [
+        list(range(50)) + list(range(100, 150)) + list(range(50, 100))
+    ]
+    # Write using flattened slots, then read back through the expanded table.
+    for i, offset in enumerate((0, 63, 64, 3199)):
+        page, token = divmod(2 * 3200 + offset, 64)
+        x[page, 0, token, 0] = i + 1
+        assert x[table[0, 50 + offset // 64], 0, token, 0] == i + 1
+    assert not y.any() and not x[:100].any() and not x[150:].any()
+    copy_kv_cache_blocks_inplace([x, y], plan.num_blocks, [KVCacheBlockCopy(2, 3)])
+    assert torch.equal(x[100:150], x[150:])
+
+
+@pytest.mark.parametrize(
+    ("dtype", "mode", "initial", "expected", "page"),
+    [
+        (torch.uint8, KVQuantMode.FP8_PER_TENSOR, 1024, 1600, 64),
+        (torch.bfloat16, KVQuantMode.NONE, 64, 800, 32),
+        (torch.float16, KVQuantMode.NONE, 1024, 1024, None),
+    ],
+)
+def test_draft_page_choice_depends_on_storage_and_native_sizes(
+    dtype, mode, initial, expected, page
+):
+    config, specs = _dflash_cache_case(KVCacheLayout.BLHNC)
+    draft = replace(
+        specs["draft.0"],
+        block_size=initial,
+        num_head_slots=None,
+        state_content_bytes=None,
+        dtype=dtype,
+        kv_quant_mode=mode,
+    )
+    specs["draft.0"] = specs["draft.1"] = draft
+    groups = get_kv_cache_groups(config, specs)
+    assert groups[1].kv_cache_spec.block_size == expected
+    assert groups[1].interleaved_kernel_block_size == page
+    stride = specs["target"].page_size_bytes
+    assert get_kv_cache_config_from_groups(config, groups, 3 * stride).num_blocks == 3
+
+
+@pytest.mark.parametrize(
+    "constraints",
+    [
+        None,
+        KVCachePageConstraints((1024,)),
+        KVCachePageConstraints((64,), max_page_stride=1024),
+        KVCachePageConstraints((64,), stride_alignment=8192),
+    ],
+)
+def test_draft_page_fallback_without_compatible_stride(constraints):
+    config, specs = _dflash_cache_case(KVCacheLayout.BLNHC, constraints)
+    group = get_kv_cache_groups(config, specs)[1]
+    assert group.interleaved_kernel_block_size is None
+    assert group.kv_cache_spec.block_size == 64
+
+
+def test_interleaved_dflash_xqa_scale_limit():
+    constraints = KVCachePageConstraints((64,), max_pool_bytes=8 << 32)
+    config, specs = _dflash_cache_case(KVCacheLayout.BLNHC, constraints)
+    groups = get_kv_cache_groups(config, specs)
+    stride = specs["target"].page_size_bytes
+    # XQA scale page indices must fit in uint32, including manual overrides.
+    limit = (8 << 32) // stride
+    assert get_kv_cache_config_from_groups(config, groups, 1 << 36).num_blocks == limit
+    config.cache_config.num_gpu_blocks_override = limit + 1
+    with pytest.raises(ValueError, match="address limit"):
+        get_kv_cache_config_from_groups(config, groups, 0)
+    # A backend without the XQA scale index restriction can use the full pool.
+    config, specs = _dflash_cache_case(KVCacheLayout.BLNHC)
+    groups = get_kv_cache_groups(config, specs)
+    config.cache_config.num_gpu_blocks_override = limit + 1
+    assert get_kv_cache_config_from_groups(config, groups, 0).num_blocks == limit + 1
+
+
+def test_dflash_preserves_external_kv_layout_and_explicit_prefix_unit():
+    config, specs = _dflash_cache_case(KVCacheLayout.BLNHC)
+    config.cache_config.prefix_match_unit = 64
+    assert get_kv_cache_groups(config, specs)[1].kv_cache_spec.block_size == 64
+    config.cache_config.prefix_match_unit = None
+    config.kv_transfer_config = object()
+    assert get_kv_cache_groups(config, specs)[1].kv_cache_spec.block_size == 64
 
 
 def test_packed_token_cache_cannot_be_split():

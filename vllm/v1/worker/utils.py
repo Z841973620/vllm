@@ -612,8 +612,10 @@ def allocate_kv_cache(
             continue
 
         num_blocks = kv_cache_config.num_blocks_of(tensor)
-        kernel_block_size = None
+        kernel_block_size = group.interleaved_kernel_block_size
         if kernel_block_sizes is not None and group_id < len(kernel_block_sizes):
+            if kernel_block_size is not None:
+                assert kernel_block_sizes[group_id] == kernel_block_size
             kernel_block_size = kernel_block_sizes[group_id]
         views = create_kv_cache_views(
             buf,
@@ -622,6 +624,7 @@ def allocate_kv_cache(
             layout,
             tensor,
             kernel_block_size=kernel_block_size,
+            interleaved=group.interleaved_kernel_block_size is not None,
         )
         kv_caches.update(zip(tensor.layers, views))
     return kv_caches
@@ -653,7 +656,10 @@ def prepare_kernel_block_sizes(
             kv_cache_spec = next(iter(kv_cache_spec.kv_cache_specs.values()))
         if isinstance(kv_cache_spec, EncoderOnlyAttentionSpec):
             continue
-        if not kv_cache_spec.has_layer_views:
+        native_page = getattr(kv_cache_group, "interleaved_kernel_block_size", None)
+        if native_page is not None:
+            kernel_block_sizes.append(native_page)
+        elif not kv_cache_spec.has_layer_views:
             kernel_block_sizes.append(kv_cache_spec.block_size)
         elif isinstance(kv_cache_spec, AttentionSpec):
             # This is an attention backend that supports virtual block splitting.

@@ -176,6 +176,14 @@ class DFlashSpeculator(DraftModelSpeculator):
         self._precompute_context_kv(0, self._num_graph_context_tokens(num_reqs))
         # Recorded in the FULL graph so replays skip the eager metadata build.
         if attn_metadata is not None and self.supports_decode_metadata_update:
+            # Capture the expansion too. Split groups read a separate kernel
+            # table that would otherwise retain the dummy IDs from capture.
+            for gid, groups in enumerate(self.attn_groups):
+                for group in groups:
+                    if group.kernel_block_size is not None:
+                        group.map_to_kernel_block_table(
+                            self.block_tables.input_block_tables[gid][:num_reqs]
+                        )
             self._update_draft_decode_metadata(attn_metadata, num_reqs)
 
     def load_draft_model(

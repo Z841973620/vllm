@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -33,6 +33,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpec,
     MambaSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
@@ -147,7 +148,20 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
         # Skip modules that don't need KV cache (eg encoder-only attention)
         if spec := attn_module.get_kv_cache_spec(vllm_config):
             if isinstance(spec, AttentionSpec):
-                spec = customize_attention_spec(attn_module.get_attn_backend(), spec)
+                backend = attn_module.get_attn_backend()
+                spec = customize_attention_spec(backend, spec)
+                if (
+                    type(spec) is SlidingWindowSpec
+                    and getattr(attn_module, "is_draft_layer", False)
+                    and spec.page_size_padded is None
+                    and spec.block_size < vllm_config.cache_config.block_size
+                    and (num_heads := getattr(attn_module, "num_heads", 0)) > 0
+                ):
+                    constraints = backend.get_kv_cache_page_constraints(
+                        spec, num_heads, vllm_config
+                    )
+                    if constraints is not None:
+                        spec = replace(spec, page_interleaving=constraints)
             kv_cache_spec[layer_name] = spec
     if vllm_config.attention_config.hisparse_config is not None:
         kv_cache_spec = resolve_hisparse_specs(vllm_config, kv_cache_spec, attn_layers)

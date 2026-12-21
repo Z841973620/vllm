@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
         KVCacheLayout,
+        KVCachePageConstraints,
         KVCacheSpec,
         KVQuantMode,
     )
@@ -74,6 +75,17 @@ class AttentionBackend(ABC):
         kv_cache_spec: "KVCacheSpec | None" = None,
     ) -> list[int | MultipleOf]:
         return [MultipleOf(1)]
+
+    @classmethod
+    def get_kv_cache_page_constraints(
+        cls, spec: "AttentionSpec", num_qo_heads: int, vllm_config: "VllmConfig"
+    ) -> "KVCachePageConstraints | None":
+        """Opt in to interleaving layers within each kernel page of a block.
+
+        Supporting a kernel block size alone does not imply that all cache
+        readers and writers honor a non-dense page stride.
+        """
+        return None
 
     @staticmethod
     @abstractmethod

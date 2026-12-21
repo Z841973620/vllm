@@ -75,6 +75,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     FullAttentionSpec,
+    KVCachePageConstraints,
     KVCacheSpec,
     KVQuantMode,
     SlidingWindowSpec,
@@ -350,6 +351,24 @@ class FlashAttentionBackend(AttentionBackend):
         ):
             return FA4_HD256_PAGE_SIZE
         return None
+
+    @classmethod
+    def get_kv_cache_page_constraints(
+        cls, spec: AttentionSpec, num_qo_heads: int, vllm_config: VllmConfig
+    ) -> KVCachePageConstraints | None:
+        # CUDA's paged attention and reshape_and_cache_flash both use
+        # the tensor's page stride. Flexible pages already fit the primary
+        # block directly. Only the fixed-page kernels need splitting.
+        if (
+            cls is not FlashAttentionBackend
+            or not current_platform.is_cuda()
+            or spec.head_size != spec.head_size_v
+            or spec.kv_quant_mode not in (KVQuantMode.NONE, KVQuantMode.FP8_PER_TENSOR)
+        ):
+            return None
+        sizes = cls.get_supported_kernel_block_sizes(spec)
+        pages = tuple(n for n in sizes if isinstance(n, int))
+        return KVCachePageConstraints(pages) if pages else None
 
     @classmethod
     def get_supported_kernel_block_sizes(

@@ -12,10 +12,43 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
     DFlashSpeculator,
 )
+from vllm.v1.worker.utils import AttentionGroup
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires a CUDA device"
 )
+
+
+def test_full_graph_replay_refreshes_split_draft_block_table():
+    manager = torch.zeros((2, 2), dtype=torch.int32, device="cuda")
+    pages = torch.full((1, 2, 4), -1, dtype=torch.int32, device="cuda")
+    observed = torch.empty_like(pages)
+    group = AttentionGroup(
+        backend=object,
+        layer_names=["draft"],
+        kv_cache_spec=SimpleNamespace(block_size=128),
+        kv_cache_group_id=1,
+        kernel_block_size=64,
+        kernel_block_table=pages,
+        kernel_block_offsets=torch.arange(2, dtype=torch.int32, device="cuda"),
+    )
+    draft = SimpleNamespace(
+        _num_graph_context_tokens=lambda n: n,
+        _precompute_context_kv=lambda *_: None,
+        supports_decode_metadata_update=True,
+        attn_groups=[[], [group]],
+        block_tables=SimpleNamespace(input_block_tables=[None, manager]),
+        _update_draft_decode_metadata=lambda *_: observed.copy_(pages),
+    )
+    DFlashSpeculator._prepare_graph_forward(draft, 1, {})
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        DFlashSpeculator._prepare_graph_forward(draft, 1, {})
+    for block in (7, 3):
+        manager[0, 1] = block
+        graph.replay()
+        assert observed[0, 0].tolist() == [0, 1, 2 * block, 2 * block + 1]
+        assert observed[0, 1].tolist() == [-1] * 4
 
 
 def _run_prepare(

@@ -89,6 +89,7 @@ from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
+    KVCachePageConstraints,
     KVCacheSpec,
     KVQuantMode,
     iter_layer_specs,
@@ -109,6 +110,11 @@ trtllm_workspace_buffer = None
 
 def _nvfp4_kv_on_fa2() -> bool:
     return any(current_platform.is_device_capability_family(f) for f in (80, 90, 120))
+
+
+def _supports_trtllm_decode_format(nvfp4_fa2: bool) -> bool:
+    # On the FA2 NVFP4 path only SM12x can use XQA for decode.
+    return not nvfp4_fa2 or current_platform.is_device_capability_family(120)
 
 
 _KVPair = tuple[torch.Tensor, torch.Tensor]
@@ -431,6 +437,54 @@ class BatchDCPPrefillWrapper:
 
 class FlashInferBackend(AttentionBackend):
     @classmethod
+    def get_kv_cache_page_constraints(
+        cls, spec: AttentionSpec, num_qo_heads: int, vllm_config: VllmConfig
+    ) -> KVCachePageConstraints | None:
+        if (
+            cls is not FlashInferBackend
+            or spec.head_size != spec.head_size_v
+            or spec.kv_quant_mode
+            not in (
+                KVQuantMode.NONE,
+                KVQuantMode.FP8_PER_TENSOR,
+                KVQuantMode.NVFP4,
+            )
+        ):
+            return None
+        # Only advertise sizes usable by native prefill as well as decode.
+        # Non-causal draft queries can bypass the large-page TRTLLM kernels.
+        pages = tuple(
+            n
+            for n in cls.get_supported_kernel_block_sizes(spec)
+            if isinstance(n, int) and n <= 64
+        )
+        nvfp4 = spec.kv_quant_mode.is_nvfp4
+        # Spec collection can run outside set_current_vllm_config. Resolve
+        # the decode path from the actual layer heads and explicit config.
+        use_xqa = (
+            vllm_config.attention_config.use_trtllm_attention is not False
+            and num_qo_heads % spec.num_kv_heads == 0
+            and _is_xqa_head_dim_supported(spec.head_size)
+            and _supports_trtllm_decode_format(nvfp4 and _nvfp4_kv_on_fa2())
+            and supports_trtllm_attention(is_prefill=False)
+            and FlashInferMetadataBuilder._get_flashinfer_trtllm_api_decode_kernel()
+            == FlashInferDecodeKernel.XQA
+        )
+        if use_xqa:
+            # FlashInfer XQA HeadPtr uses uint32 page_index * stride in
+            # units of heads. NVFP4 data and scales use different units.
+            head_bytes = spec.head_size * get_dtype_size(spec.dtype)
+            data_bytes = spec.head_size // 2 if nvfp4 else head_bytes
+            unit = spec.head_size // 16 if nvfp4 else head_bytes
+            return KVCachePageConstraints(
+                pages, stride_alignment=data_bytes, max_pool_bytes=unit << 32
+            )
+        # TRTLLM-GEN uses signed int strides in elements (two per FP4 byte).
+        return KVCachePageConstraints(
+            pages, max_page_stride=((1 << 31) - 1) // (2 if nvfp4 else 1)
+        )
+
+    @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
         """NVFP4 stores K and V as separate per-head slots of packed fp4 data
         plus fp8 block scales."""
@@ -570,9 +624,7 @@ class FlashInferBackend(AttentionBackend):
         # 256 do not fit (mirrors vllm#55380: head_size > 256 rejected on
         # SM75).
         capability = current_platform.get_device_capability()
-        if capability is not None and (
-            capability.major, capability.minor
-        ) == (7, 5):
+        if capability is not None and (capability.major, capability.minor) == (7, 5):
             return [64, 128, 256]
         return [64, 128, 256, 512]
 
@@ -877,7 +929,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # XQA reads an NVFP4 cache only on SM12x; SM90 decodes it with fa2.
         can_use_xqa_or_trtllm_gen_decode = can_use_trtllm_attention(
             self.num_qo_heads, self.num_kv_heads, is_prefill=False
-        ) and (not self.nvfp4_fa2 or current_platform.is_device_capability_family(120))
+        ) and _supports_trtllm_decode_format(self.nvfp4_fa2)
         # Page sizes >= 128 require the trtllm-gen GQA/MQA path (guaranteed by
         # get_supported_kernel_block_sizes).
         assert self.page_size <= 64 or (
@@ -1031,11 +1083,8 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             # above with model-dtype Q, while SM100 uses trtllm-gen.
             # Architectures with only fa2 (e.g. SM89, SM120) cannot
             # consume FP8 queries, so keep the model dtype for Q there.
-            if current_platform.is_device_capability(
-                90
-            ) or (
-                current_platform.is_device_capability_family(100)
-                and not is_thor
+            if current_platform.is_device_capability(90) or (
+                current_platform.is_device_capability_family(100) and not is_thor
             ):
                 return FlashInferBackend.get_dtype_for_flashinfer(cache_dtype)
             return self.model_config.dtype
@@ -1143,10 +1192,9 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 # graphs (for example 1024 requests with a 1600-token page).
                 # Keep headroom above that planner requirement. CUDA 12.x
                 # identified the same device as SM101.
-                if (
-                    current_platform.is_device_capability(101)
-                    or current_platform.is_device_capability(110)
-                ):
+                if current_platform.is_device_capability(
+                    101
+                ) or current_platform.is_device_capability(110):
                     est = max(est, FLASHINFER_WORKSPACE_BUFFER_SIZE_THOR)
                 buffer_size = max(buffer_size, est)
             self._workspace_buffer = torch.zeros(

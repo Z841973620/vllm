@@ -381,6 +381,8 @@ def create_kv_cache_views(
     layout: KVCacheLayout,
     kv_cache_tensor: KVCacheTensor,
     kernel_block_size: int | None = None,
+    *,
+    interleaved: bool = False,
 ) -> list[torch.Tensor]:
     """View a flat int8 buffer as one 4D ``[B, H, N, C]`` view per layer.
 
@@ -395,11 +397,19 @@ def create_kv_cache_views(
     )
     ratio = shape_bytes[0] // num_blocks
     if ratio > 1:
-        # Kernel blocks subdivide a manager block into `ratio` equal pieces, so
-        # they sit a constant stride apart only if a block is one dense page: no
-        # padding at its end, and no other layer's page before the next block.
+        # Ordinary virtual splitting requires a dense page per layer. An
+        # interleaved group instead repeats all layers in each equal slice.
         dense_page_size = prod(compute_layer_kv_cache_shape_bytes(spec, 1)[1:])
-        if block_stride != dense_page_size:
+        if interleaved:
+            if (
+                not layout.is_block_outermost
+                or not layout.is_block_compact
+                or layer_stride * ratio != dense_page_size
+                or kv_cache_tensor.offset + num_layers * layer_stride
+                > block_stride // ratio
+            ):
+                raise ValueError("Invalid interleaved KV cache page strides")
+        elif block_stride != dense_page_size:
             raise ValueError(
                 f"The resolved KV cache layout ({layout.name}) does not store "
                 "blocks as dense, unpadded pages (block stride "
@@ -846,9 +856,25 @@ class ChunkedLocalAttentionSpec(AttentionSpec):
         )
 
 
+@dataclass(frozen=True)
+class KVCachePageConstraints:
+    """Native pages a backend can read and write at a non-dense byte stride.
+
+    Reported by the worker, since the planner may not have a GPU. The kernel
+    must accept a dense page interior with other layers between successive
+    pages. Limits apply to the physical page pitch and the shared pool.
+    """
+
+    kernel_block_sizes: tuple[int, ...]
+    stride_alignment: int = 1
+    max_page_stride: int | None = None
+    max_pool_bytes: int | None = None
+
+
 @dataclass(frozen=True, kw_only=True)
 class SlidingWindowSpec(AttentionSpec):
     sliding_window: int
+    page_interleaving: KVCachePageConstraints | None = None
     # The trailing edge of the window is extended by ``extra_retained_tokens``
     # so that those extra trailing tokens' blocks are retained (but not
     # attended). This is needed for multi-module spec decoding which can
@@ -1416,7 +1442,8 @@ class KVCacheTensor:
     contiguous region (``layer_stride = page * num_blocks``,
     ``block_stride = page``); block-outermost layouts make each block a
     block of all layers' pages (``layer_stride = page``, ``block_stride`` =
-    the packed block). Tensors whose address ranges overlap
+    the packed block). Interleaved groups repeat this layer pattern once
+    per kernel page inside the same manager block. Tensors whose addresses overlap
     alias the same bytes: cache groups overlay each other, which is sound
     because a block ID is owned by one group at a time.
     """
@@ -1454,6 +1481,9 @@ class KVCacheGroupSpec:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+    # When set, each manager block contains [subpage, layer, ...] instead
+    # of [layer, ...]. The block table expands to this kernel page size.
+    interleaved_kernel_block_size: int | None = None
 
 
 @dataclass

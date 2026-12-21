@@ -1585,6 +1585,38 @@ def validate_kv_cache_layout(
         )
 
 
+def _limit_interleaved_kv_memory(
+    vllm_config: VllmConfig, groups: list[KVCacheGroupSpec], available: int
+) -> int:
+    """Respect backend address widths in admission, auto-fit and allocation."""
+    for group in groups:
+        if group.interleaved_kernel_block_size is None:
+            continue
+        first = _get_per_layer_spec(group, group.layer_names[0])
+        assert isinstance(first, SlidingWindowSpec)
+        assert first.page_interleaving is not None
+        limit = first.page_interleaving.max_pool_bytes
+        if limit is None:
+            continue
+        override = vllm_config.cache_config.num_gpu_blocks_override
+        if override is not None:
+            max_blocks = limit // _pool_bytes_per_block(vllm_config, groups)
+            if override > max_blocks:
+                raise ValueError(
+                    f"num_gpu_blocks_override={override} exceeds the address "
+                    f"limit of {max_blocks} blocks for {group.layer_names[0]}."
+                )
+        if available > limit:
+            logger.warning_once(
+                "Limiting the shared KV cache to %d GiB to prevent page "
+                "address overflow for %s.",
+                limit >> 30,
+                group.layer_names[0],
+            )
+            available = limit
+    return available
+
+
 def get_kv_cache_config_from_groups(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
@@ -1624,6 +1656,9 @@ def get_kv_cache_config_from_groups(
     bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups, layout)
     interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
 
+    available_memory = _limit_interleaved_kv_memory(
+        vllm_config, kv_cache_groups, available_memory
+    )
     num_blocks = available_memory // bytes_per_block
     num_blocks = may_override_num_blocks(vllm_config, num_blocks)
     size = bytes_per_block * num_blocks
@@ -1661,6 +1696,7 @@ def get_kv_cache_config_from_groups(
                 num_blocks,
                 len(layer_names),
                 layout,
+                kernel_block_size=group.interleaved_kernel_block_size,
                 fixed_strides=(None, block_stride, None, None, None),
             )
             kv_cache_tensors.append(
@@ -1748,7 +1784,7 @@ def _promote_local_kv_cache_specs(
                 target_cls,
                 # Promoted specs allocate blocks for all tokens and never free
                 # below the window, so the trailing-edge extension is moot.
-                drop=("extra_retained_tokens",),
+                drop=("extra_retained_tokens", "page_interleaving"),
                 block_size=block_size,
                 page_size_padded=promoted_page_size_padded(spec, block_size),
             )
@@ -2124,6 +2160,95 @@ def _largest_divisor_at_most(value: int, limit: int) -> int:
     return 1
 
 
+def _interleave_draft_pages(
+    vllm_config: VllmConfig, groups: list[KVCacheGroupSpec]
+) -> None:
+    """Pack several native draft pages into one shared pool block.
+
+    Interleave layers within each subpage so page b * ratio + j has a
+    constant byte stride, including across manager block boundaries. The
+    flattened slot number is unchanged. Only grow into existing slack.
+    """
+    stride = None
+    for group in groups:
+        spec = group.kv_cache_spec
+        if not isinstance(spec, UniformTypeKVCacheSpecs):
+            continue
+        first = spec.first_spec
+        if not (
+            isinstance(first, SlidingWindowSpec)
+            and first.page_interleaving is not None
+            and first.page_size_padded is None
+            and first.tokens_per_state == 1
+            and all(s == first for s in spec.kv_cache_specs.values())
+        ):
+            continue
+        if stride is None:
+            pc = vllm_config.parallel_config
+            layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+            if (
+                vllm_config.kv_transfer_config is not None
+                or pc.pipeline_parallel_size != 1
+                or pc.decode_context_parallel_size != 1
+                or pc.prefill_context_parallel_size != 1
+                or vllm_config.attention_config.hisparse_config is not None
+                or not layout.is_block_compact
+                or vllm_config.cache_config.prefix_match_unit is not None
+            ):
+                return
+            stride = _pool_bytes_per_block(vllm_config, groups)
+
+        primary = vllm_config.cache_config.block_size
+        constraints = first.page_interleaving
+        alignment = math.lcm(
+            128, constraints.stride_alignment, first.get_block_stride_alignment()
+        )
+        if not primary or stride % alignment:
+            continue
+
+        # The initially selected page need not divide the primary block
+        # (e.g. 1024 vs 3200). Maximize useful tokens, breaking ties in
+        # favor of larger native pages to keep the kernel table small.
+        best = (first.block_size, 0)
+        for page in constraints.kernel_block_sizes:
+            if page <= 0 or primary % page:
+                continue
+            layer_bytes = first.copy_with_new_block_size(page).page_size_bytes
+            if layer_bytes % alignment:
+                continue
+            ratio = _largest_divisor_at_most(
+                math.gcd(primary // page, stride // alignment),
+                stride // (layer_bytes * len(group.layer_names)),
+            )
+            if ratio <= 1 or (
+                constraints.max_page_stride is not None
+                and stride // ratio > constraints.max_page_stride
+            ):
+                continue
+            best = max(best, (page * ratio, page))
+        block_size, page = best
+        if block_size <= first.block_size:
+            continue
+
+        ratio = block_size // page
+        packed = replace(
+            first, block_size=block_size, block_stride_alignment=alignment * ratio
+        )
+        group.kv_cache_spec = UniformTypeKVCacheSpecs(
+            block_size=packed.block_size,
+            kv_cache_specs=dict.fromkeys(spec.kv_cache_specs, packed),
+        )
+        group.interleaved_kernel_block_size = page
+        logger.info_once(
+            "Interleaving draft KV pages: %d tokens per manager block, "
+            "%d tokens per kernel page, %d bytes per page across %d layers.",
+            packed.block_size,
+            page,
+            stride // ratio,
+            len(group.layer_names),
+        )
+
+
 def _ensure_min_page_size(
     groups: list[KVCacheGroupSpec],
     common_page: int,
@@ -2208,6 +2333,7 @@ def get_kv_cache_groups(
         packed_groups += [
             KVCacheGroupSpec([name], spec) for name, spec in hidden_specs.items()
         ]
+        _interleave_draft_pages(vllm_config, packed_groups)
         return packed_groups
 
     # Prefer preserving each layer's cache semantics. If physical pages cannot
@@ -2624,6 +2750,10 @@ def get_kv_cache_configs(
             adjusted_memory.append(override * bytes_per_block)
         available_memory = adjusted_memory
 
+    available_memory = [
+        _limit_interleaved_kv_memory(vllm_config, groups, avail_mem)
+        for groups, avail_mem in zip(projected_groups_per_worker, available_memory)
+    ]
     # Reserve the null block BlockPool permanently holds back, so auto-fit and
     # the capacity check both plan against usable blocks. Allocation below
     # still uses the full memory.
