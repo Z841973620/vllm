@@ -716,9 +716,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 and speculative_config.target_model_config is not None
             ):
                 architecture = speculative_config.target_model_config.architecture
-            if architecture != "Qwen4MoeForConditionalGeneration":
+            if architecture not in (
+                "Qwen4ExpForConditionalGeneration",
+                "Qwen4MoeForConditionalGeneration",
+            ):
                 raise NotImplementedError(
-                    "QSA QAT NVFP4 KV cache requires Qwen4MoeForConditionalGeneration"
+                    "QSA QAT NVFP4 KV cache requires a Qwen4Exp "
+                    "ForConditionalGeneration checkpoint"
                 )
         if cache_config.cache_dtype not in (
             "auto",
