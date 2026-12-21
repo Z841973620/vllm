@@ -373,6 +373,7 @@ def fi_chunk_gated_delta_rule(
     checkpoint_cu_starts: torch.Tensor | None = None,
     checkpoint_every_n_tokens: int = 0,
     use_cp: Literal["auto"] | bool = "auto",
+    output: torch.Tensor | None = None,
 ):
     from flashinfer.gdn_prefill import (
         chunk_gated_delta_rule as chunk_gated_delta_rule_fi,
@@ -407,6 +408,7 @@ def fi_chunk_gated_delta_rule(
         checkpoint_cu_starts=checkpoint_cu_starts,
         checkpoint_every_n_tokens=checkpoint_every_n_tokens,
         use_cp=use_cp,
+        output=output,
         backend="flashinfer",
     )
     # FlashInfer returns (output, state) when output_final_state=True,
@@ -460,7 +462,7 @@ class ChunkGatedDeltaRule(CustomOp):
         core_attn_out: torch.Tensor | None = None,
         aiter_prefill_metadata: object | None = None,
     ):
-        o, final_state = fi_chunk_gated_delta_rule(
+        return fi_chunk_gated_delta_rule(
             q=q,
             k=k,
             v=v,
@@ -470,12 +472,12 @@ class ChunkGatedDeltaRule(CustomOp):
             output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            output=(
+                core_attn_out.view(-1)[: v.numel()].view(v.shape[1:])
+                if core_attn_out is not None
+                else None
+            ),
         )
-        if core_attn_out is not None:
-            o_flat = o.squeeze(0).reshape(-1)
-            co_flat = core_attn_out.reshape(-1)
-            co_flat[: o_flat.numel()].copy_(o_flat)
-        return o, final_state
 
     def forward_native(
         self,
@@ -1684,7 +1686,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         b: torch.Tensor,
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
-    ):
+        *,
+        skip_spec: bool = False,
+    ) -> None:
         """Core conv1d + recurrent attention (standard path).
 
         Args:
@@ -1692,6 +1696,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             b: beta gating vector                   (num_tokens, num_heads)
             a: alpha gating vector                  (num_tokens, num_heads)
             core_attn_out: Pre-allocated output buffer for attention results.
+            skip_spec: If True, skip the contiguous spec prefix (already
+                computed by the caller) and run only the non-spec tail.
 
         """
         forward_context = get_forward_context()
@@ -1751,23 +1757,40 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if current_platform.is_rocm():
             self._warm_flydsl_prefill(conv_state, conv_weights)
 
-        if spec_sequence_masks is not None:
-            if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
-                mixed_qkv_spec = mixed_qkv
-                a_spec = a
-                b_spec = b
-                mixed_qkv_non_spec = None
-            else:
-                mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
-                a_spec = a.index_select(0, spec_token_indx)
-                b_spec = b.index_select(0, spec_token_indx)
-                mixed_qkv_non_spec = mixed_qkv.index_select(0, non_spec_token_indx)
+        spec_slice: slice | None = None
+        non_spec_slice: slice | None = None
+        if spec_sequence_masks is None:
+            non_spec_slice = slice(None, num_actual_tokens)
+            mixed_qkv_spec = a_spec = b_spec = None
+            mixed_qkv_non_spec, a_non_spec, b_non_spec = mixed_qkv, a, b
+        elif attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
+            spec_slice = slice(None, num_actual_tokens)
+            mixed_qkv_spec, a_spec, b_spec = mixed_qkv, a, b
+            mixed_qkv_non_spec = a_non_spec = b_non_spec = None
+        elif attn_metadata.is_spec_prefix_contiguous:
+            n_spec = attn_metadata.num_spec_decode_tokens
+            assert n_spec + attn_metadata.num_prefill_tokens == num_actual_tokens
+            spec_slice = slice(None, n_spec)
+            non_spec_slice = slice(n_spec, num_actual_tokens)
+            mixed_qkv_spec, mixed_qkv_non_spec = (
+                mixed_qkv[spec_slice],
+                mixed_qkv[non_spec_slice],
+            )
+            a_spec, a_non_spec = a[spec_slice], a[non_spec_slice]
+            b_spec, b_non_spec = b[spec_slice], b[non_spec_slice]
         else:
-            mixed_qkv_spec = None
-            mixed_qkv_non_spec = mixed_qkv
+            mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
+            a_spec = a.index_select(0, spec_token_indx)
+            b_spec = b.index_select(0, spec_token_indx)
+            mixed_qkv_non_spec = mixed_qkv.index_select(0, non_spec_token_indx)
+            a_non_spec = a.index_select(0, non_spec_token_indx)
+            b_non_spec = b.index_select(0, non_spec_token_indx)
+
+        assert not skip_spec or attn_metadata.is_spec_prefix_contiguous
+        run_spec = spec_sequence_masks is not None and not skip_spec
 
         # 1.1: Process the multi-query part
-        if spec_sequence_masks is not None:
+        if run_spec:
             # spec_state_indices_tensor is always set when spec_sequence_masks is set
             assert spec_state_indices_tensor is not None
             mixed_qkv_spec = causal_conv1d_update(
@@ -1843,8 +1866,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             mixed_qkv_non_spec = None
 
-        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
-
         # Split mixed non-spec-decode+prefill to process independently
         split_non_spec = (
             spec_sequence_masks is None
@@ -1861,12 +1882,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             assert mixed_qkv_non_spec is not None, (
                 "mixed_qkv_non_spec must be provided for prefill path"
             )
-            if spec_sequence_masks is not None:
-                a_non_spec = a.index_select(0, non_spec_token_indx)
-                b_non_spec = b.index_select(0, non_spec_token_indx)
-            else:
-                a_non_spec = a
-                b_non_spec = b
+            assert a_non_spec is not None and b_non_spec is not None
 
             if split_non_spec:
                 conv_output_prefill = mixed_qkv_non_spec[num_decode_tokens:]
@@ -1944,7 +1960,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # 2. Recurrent attention
 
         # 2.1: Process the multi-query part
-        if spec_sequence_masks is not None:
+        if run_spec:
+            query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
             core_attn_out_spec, last_recurrent_state = (
                 fused_sigmoid_gating_delta_rule_update(
                     A_log=self.A_log,
@@ -1993,6 +2010,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out_decode = None
 
         # 2.3: Process the remaining part (prefill chunk, or non-spec decode-only)
+        prefill_out = None
         if attn_metadata.num_prefills > 0:
             # State indices, initial-state mask and cu_seqlens for the chunk
             # kernel are precomputed by the metadata builder (the prefill tail
@@ -2008,7 +2026,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     ssm_state, prefill_state_indices, prefill_has_initial_state
                 )
             plan = attn_metadata.flashinfer_checkpoint_plan
-            prefill_out = None
+            prefill_slice = (
+                slice(num_decode_tokens, num_actual_tokens)
+                if split_non_spec
+                else non_spec_slice
+            )
+            if (
+                prefill_slice is not None
+                and fused_prefill is None
+                and self.gdn_prefill_backend in ("flashinfer", "aiter_flydsl")
+            ):
+                prefill_out = core_attn_out[prefill_slice].unsqueeze(0)
             if fused_prefill is not None:
                 assert fused_prefill_pool is not None
                 core_attn_out_non_spec = _run_gdn_fused_prefill(
@@ -2024,13 +2052,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 last_recurrent_state = fused_prefill_pool
             elif plan is None:
                 assert initial_state is not None
-                if (
-                    self.gdn_prefill_backend == "aiter_flydsl"
-                    and spec_sequence_masks is None
-                ):
-                    prefill_out = core_attn_out[
-                        num_decode_tokens:num_actual_tokens
-                    ].unsqueeze(0)
                 (
                     core_attn_out_non_spec,
                     last_recurrent_state,
@@ -2072,6 +2093,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     state_checkpoints=state_checkpoints,
                     checkpoint_cu_starts=plan.cu_starts,
                     checkpoint_every_n_tokens=plan.every_n_tokens,
+                    output=prefill_out.squeeze(0) if prefill_out is not None else None,
                 )
                 assert attn_metadata.checkpoint is not None
                 assert non_spec_query_start_loc is not None
@@ -2087,7 +2109,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             # Init cache
             ssm_state[prefill_state_indices] = last_recurrent_state.to(ssm_state.dtype)
 
-            if split_non_spec:
+            if split_non_spec and prefill_out is not None:
+                core_attn_out[:num_decode_tokens] = core_attn_out_decode.squeeze(0)
+            elif split_non_spec:
                 # Stitch the peeled decode outputs in front of the prefill
                 # outputs (decode-first order).
                 core_attn_out_non_spec = torch.cat(
@@ -2117,15 +2141,20 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out_non_spec, last_recurrent_state = None, None
 
         # 3. Merge core attention output
-        if spec_sequence_masks is not None and core_attn_out_non_spec is not None:
-            core_attn_out.index_copy_(0, spec_token_indx, core_attn_out_spec.squeeze(0))
-            core_attn_out.index_copy_(
-                0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0)
-            )
-        elif spec_sequence_masks is not None:
-            core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
-        else:
-            core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+        if core_attn_out_spec is not None:
+            if spec_slice is not None:
+                core_attn_out[spec_slice] = core_attn_out_spec.squeeze(0)
+            else:
+                core_attn_out.index_copy_(
+                    0, spec_token_indx, core_attn_out_spec.squeeze(0)
+                )
+        if core_attn_out_non_spec is not None and prefill_out is None:
+            if non_spec_slice is not None:
+                core_attn_out[non_spec_slice] = core_attn_out_non_spec.squeeze(0)
+            else:
+                core_attn_out.index_copy_(
+                    0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0)
+                )
 
     def _split_conv_output(
         self, conv_output: torch.Tensor
@@ -2449,17 +2478,42 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             return
 
         assert isinstance(attn_metadata, GDNAttentionMetadata)
-        if (
-            self._can_use_fused_gdn_mtp_decode(attn_metadata)
-            and attn_metadata.num_prefills == 0
+        if self._can_use_fused_gdn_mtp_decode(attn_metadata) and (
+            attn_metadata.num_prefills == 0 or attn_metadata.is_spec_prefix_contiguous
         ):
+            if attn_metadata.num_prefills == 0:
+                self._forward_core_decode_spec_fused_norm(
+                    mixed_qkv=mixed_qkv,
+                    b=b,
+                    a=a,
+                    output_gate=output_gate,
+                    core_attn_out=core_attn_out,
+                    attn_metadata=attn_metadata,
+                )
+                return
+            # Slice in the caller so pure-spec FULL CUDA-graph capture stays
+            # untouched; running spec first keeps spec conv -> MTP PDL adjacent.
+            n_spec = attn_metadata.num_spec_decode_tokens
             self._forward_core_decode_spec_fused_norm(
+                mixed_qkv=mixed_qkv[:n_spec],
+                b=b[:n_spec],
+                a=a[:n_spec],
+                output_gate=output_gate[:n_spec],
+                core_attn_out=core_attn_out[:n_spec],
+                attn_metadata=attn_metadata,
+            )
+            self._forward_core(
                 mixed_qkv=mixed_qkv,
                 b=b,
                 a=a,
-                output_gate=output_gate,
                 core_attn_out=core_attn_out,
-                attn_metadata=attn_metadata,
+                skip_spec=True,
+            )
+            num_actual_tokens = attn_metadata.num_actual_tokens
+            self._rms_norm_gated_cuda(
+                core_attn_out[n_spec:num_actual_tokens],
+                output_gate[n_spec:num_actual_tokens],
+                core_attn_out[n_spec:num_actual_tokens],
             )
             return
         self._forward_core(
