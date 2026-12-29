@@ -3,6 +3,7 @@
 
 import copy
 import functools
+import math
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Literal, Self, get_args
 
@@ -605,6 +606,42 @@ class SpeculativeConfig:
     during rejection sampling. This comes at the cost of additional GPU memory
     usage."""
 
+    draft_temperature_scale: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False
+    )
+    """DFlash2 probabilistic drafting only. Multiply the target sampling
+    temperature by this factor for proposals. The target distribution is
+    unchanged. None preserves the original proposal distribution."""
+
+    dflash2_aux_hidden_state: Literal["hc_mean", "hc_mix"] | None = None
+    """Override a Qwen4 DFlash2 drafter's aux_hidden_state metadata.
+    hc_mix uses the next attention block's mixed input, hc_mean averages
+    residual streams. Older checkpoints without metadata retain hc_mean.
+    Select the representation used to train the drafter."""
+
+    dflash2_draft_head: Literal["fp8", "nvfp4"] | None = None
+    """Use a private copy of the draft vocabulary projection for approximate
+    shortlisting, then rescore with the original BF16 weights. FP8 screens
+    down to 64 tokens, NVFP4 to 256. Only affects proposals. Requires a
+    single GPU with Model Runner V2, no LoRA and a BF16 output head. None
+    keeps the full vocabulary projection. Target weights are unchanged."""
+
+    dflash2_tree_width: int = Field(default=1, ge=1, strict=True)
+    """Maximum number of root-to-leaf paths to verify for a single DFlash2
+    decode request. 1 verifies a single chain. Higher widths use extra
+    target token rows and reserve private KV/state pages for sibling paths.
+    Requires greedy drafting, standard verification and Model Runner V2.
+    Target sampling can be greedy or stochastic."""
+
+    dflash2_tree_step_ms: list[float] | None = None
+    """Measured end-to-end decode step times in milliseconds for widths 1
+    through dflash2_tree_width at the configured num_speculative_tokens.
+    Provide one finite positive time per width, including the single chain.
+    The selector chooses the number of complete paths that maximizes expected
+    tokens advanced per millisecond. With width 1 this optimizes the entire
+    chain on the GPU without any host decision or extra KV blocks. None
+    keeps the original greedy chain and fixed-width selection."""
+
     dspark_draft_topk: int | None = Field(default=None, ge=1)
     """For Qwen3 DSpark drafting, evaluate the Markov projection only for the
     top-k base-logit candidates. Requires draft tensor parallel size 1."""
@@ -630,6 +667,17 @@ class SpeculativeConfig:
             "dspark",
         )
         factors.append(uses_aux_hidden_states)
+        if self.draft_temperature_scale is not None:
+            factors.append(("draft_temperature_scale", self.draft_temperature_scale))
+        if self.dflash2_aux_hidden_state == "hc_mix":
+            factors.append(("dflash2_aux_hidden_state", "hc_mix"))
+        if self.dflash2_draft_head:
+            factors.append(("dflash2_draft_head", self.dflash2_draft_head))
+        if self.dflash2_tree_width > 1:
+            factors.append(("dflash2_tree_width", self.dflash2_tree_width))
+        step_ms = getattr(self, "dflash2_tree_step_ms", None)
+        if step_ms is not None:
+            factors.append(("dflash2_tree_step_ms", tuple(step_ms)))
         if self.method == "dspark":
             factors.append(self.enable_adaptive_verification)
 
@@ -641,6 +689,14 @@ class SpeculativeConfig:
                 "eagle_aux_hidden_state_layer_ids",
                 None,
             )
+            if not layer_ids and self.method == "dflash":
+                layer_ids = _get_nested_config_value(
+                    self.draft_model_config.hf_config,
+                    "dflash_config",
+                    "target_layer_ids",
+                )
+                if layer_ids:
+                    layer_ids = [i + 1 for i in layer_ids]
             if layer_ids is not None and uses_aux_hidden_states:
                 # Convert to tuple to make it hashable
                 factors.append(tuple(layer_ids))
@@ -1833,6 +1889,63 @@ class SpeculativeConfig:
             raise ValueError(
                 "Expected num_speculative_tokens to be greater "
                 f"than zero ({self.num_speculative_tokens})."
+            )
+
+        step_ms = getattr(self, "dflash2_tree_step_ms", None)
+        draft_head = getattr(self, "dflash2_draft_head", None)
+        tree_selection = self.dflash2_tree_width > 1 or step_ms is not None
+        draft = self.draft_model_config
+        aux_source = getattr(self, "dflash2_aux_hidden_state", None)
+        target = getattr(self, "target_model_config", None)
+        if (
+            aux_source is None
+            and self.method == "dflash"
+            and draft is not None
+            and "DFlash2DraftModel" in draft.architectures
+            and target is not None
+            and target.hf_text_config.model_type in ("qwen4_moe_text", "qwen4_exp_text")
+        ):
+            aux_source = getattr(draft.hf_config, "aux_hidden_state", None)
+            if aux_source not in (None, "hc_mean", "hc_mix"):
+                raise ValueError(f"Invalid DFlash2 aux_hidden_state: {aux_source!r}.")
+            self.dflash2_aux_hidden_state = aux_source
+        scale = getattr(self, "draft_temperature_scale", None)
+        if scale is not None and self.draft_sample_method != "probabilistic":
+            raise ValueError("draft_temperature_scale requires probabilistic drafting.")
+        if tree_selection or draft_head or aux_source or scale is not None:
+            if (
+                self.method != "dflash"
+                or draft is None
+                or "DFlash2DraftModel" not in draft.architectures
+                or "LiLiCorrDraftModel" in draft.architectures
+            ):
+                raise ValueError("DFlash2 options require a DFlash2 draft model.")
+            top_k = _get_nested_config_value(
+                draft.hf_config, "dflash_config", "selector_top_k"
+            )
+            if top_k is None or self.dflash2_tree_width > int(top_k):
+                raise ValueError(
+                    f"dflash2_tree_width must not exceed selector_top_k={top_k}."
+                )
+            if tree_selection and (
+                self.draft_sample_method != "greedy"
+                or self.rejection_sample_method != "standard"
+                or self.enable_adaptive_verification
+                or self.num_speculative_tokens_per_batch_size is not None
+                or self.use_heterogeneous_vocab
+            ):
+                raise ValueError(
+                    "DFlash2 tree verification requires greedy drafting, standard "
+                    "rejection sampling, fixed depth and a shared vocabulary."
+                )
+
+        if step_ms is not None and (
+            len(step_ms) != self.dflash2_tree_width
+            or not all(math.isfinite(t) and t > 0 for t in step_ms)
+        ):
+            raise ValueError(
+                "dflash2_tree_step_ms must contain one finite positive time "
+                f"per width from 1 through {self.dflash2_tree_width}."
             )
 
         if self.rejection_sample_method == "synthetic":

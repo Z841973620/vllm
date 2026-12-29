@@ -833,10 +833,7 @@ class Worker(WorkerBase):
 
             b12x_warmup(
                 self,
-                list(
-                    self.vllm_config.compilation_config.cudagraph_capture_sizes
-                    or []
-                ),
+                list(self.vllm_config.compilation_config.cudagraph_capture_sizes or []),
             )
         except Exception:
             logger.exception(
@@ -892,7 +889,11 @@ class Worker(WorkerBase):
         """Allocate GPU KV cache with the specified kv_cache_config."""
         # Update local config with adjusted num blocks after profiling,
         # so that it's available to the warmup stage.
-        self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
+        # In the uniprocess executor this configuration may be shared with
+        # the engine. Keep its capacity consistent with the scheduler pool.
+        self.cache_config.num_gpu_blocks = (
+            kv_cache_config.num_blocks - kv_cache_config.tree_scratch_blocks
+        )
 
         # Adopt the engine core's layout and prefix-cache granularity; workers
         # spawned after resolution (e.g. elastic EP scale-up) only see them

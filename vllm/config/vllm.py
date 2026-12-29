@@ -2132,6 +2132,7 @@ class VllmConfig:
         # Resolve kv_offloading-derived connector name into kv_transfer_config
         # before the HMA check below, which inspects the connector class.
         self._post_init_kv_transfer_config()
+        self._validate_dflash2_tree()
         self._verify_aux_output_compatibility()
 
         # Hybrid KV cache manager (HMA) runtime rules:
@@ -2998,6 +2999,78 @@ class VllmConfig:
             unsupported.append("batch-sharded sampling")
 
         return unsupported
+
+    def _validate_dflash2_tree(self) -> None:
+        spec = self.speculative_config
+        if getattr(spec, "dflash2_aux_hidden_state", None) == "hc_mix":
+            from vllm.platforms import current_platform
+
+            if (
+                not current_platform.is_cuda()
+                or self.parallel_config.pipeline_parallel_size != 1
+                or self.model_config.hf_text_config.model_type
+                not in ("qwen4_moe_text", "qwen4_exp_text")
+            ):
+                raise ValueError(
+                    "dflash2_aux_hidden_state requires a CUDA Qwen4 target "
+                    "without pipeline parallelism."
+                )
+        if (
+            spec is not None
+            and getattr(spec, "dflash2_draft_head", None)
+            and (
+                not self.use_v2_model_runner
+                or self.parallel_config.world_size != 1
+                or self.lora_config is not None
+            )
+        ):
+            raise ValueError(
+                "dflash2_draft_head requires a single GPU, Model Runner V2 "
+                "and no LoRA adapters."
+            )
+        if spec is None or spec.dflash2_tree_width == 1:
+            return
+        parallel = self.parallel_config
+        if (
+            not self.use_v2_model_runner
+            or parallel.world_size != 1
+            or parallel.data_parallel_size != 1
+            or parallel.use_ubatching
+            or parallel.enable_batch_sharded_sampling
+        ):
+            raise ValueError(
+                "DFlash2 tree verification requires a single GPU with Model "
+                "Runner V2, without microbatching or batch-sharded sampling."
+            )
+        if (
+            self.kv_transfer_config is not None
+            or self.attention_config.hisparse_config is not None
+            or self.cache_config.use_replayssm
+            or self.cache_config.kv_sharing_fast_prefill
+            or self.aux_output_config.enabled
+            or self.lora_config is not None
+            or self.watermark_config is not None
+            or self.model_config.logits_processors
+            or self.model_config.return_sampling_mask
+            or self.model_config.enable_trace_replay
+            or self.model_config.is_encoder_decoder
+        ):
+            raise ValueError(
+                "DFlash2 tree verification requires a decoder-only target without "
+                "KV transfer, HiSparse, ReplaySSM, KV-sharing fast prefill, auxiliary "
+                "outputs, LoRA, watermarking, custom logits processors, sampling "
+                "masks or trace replay."
+            )
+        width = spec.dflash2_tree_width
+        rows = width * (spec.num_speculative_tokens + 1)
+        if (
+            self.scheduler_config.max_num_seqs < width
+            or self.scheduler_config.max_num_batched_tokens < rows
+        ):
+            raise ValueError(
+                f"DFlash2 tree verification needs max_num_seqs >= {width} and "
+                f"max_num_batched_tokens >= {rows} for its internal decode rows."
+            )
 
     def _validate_adaptive_verification(self) -> None:
         spec_config = self.speculative_config

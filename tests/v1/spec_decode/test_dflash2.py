@@ -12,7 +12,10 @@ from vllm.model_executor.models.qwen3_dflash import (
 from vllm.model_executor.models.qwen3_dflash2 import _grouped_conv, _score_edges
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
-from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
+    DFlash2Speculator,
+    _build_draft_tree,
+)
 
 
 @pytest.mark.parametrize("block_size", [5, 8])
@@ -174,6 +177,80 @@ def test_selector_leaves_greedy_drafting_without_proposal_logits(monkeypatch):
     speculator = DFlash2Speculator(None, torch.device("cpu"))
 
     assert speculator.draft_logits is None
+    assert speculator.tree_draft_tokens is None
+
+
+def test_tree_draft_buffers(monkeypatch):
+    _stub_base(monkeypatch, None)
+    config = SimpleNamespace(speculative_config=SimpleNamespace(dflash2_tree_width=2))
+    speculator = DFlash2Speculator(config, torch.device("cpu"))
+    assert speculator.tree_draft_tokens is not None
+    assert speculator.tree_draft_tokens.shape == (2, 2, 4)
+    config.speculative_config.dflash2_tree_width = 4
+    with pytest.raises(ValueError, match="selector_top_k"):
+        DFlash2Speculator(config, torch.device("cpu"))
+
+
+@pytest.mark.parametrize("steps", [1, 2, 7])
+def test_draft_tree_ranks_new_prefixes(steps: int):
+    """Compare against explicit enumeration of every greedy-suffix path."""
+    batch, top_k, width = 3, 5, 4
+    rng = torch.Generator().manual_seed(42)
+    scores = torch.randn(batch, steps, top_k, top_k, generator=rng)
+    ids = torch.arange(batch * steps * top_k).view(batch, steps, top_k) + 31
+    walked = torch.empty(batch, steps, top_k)
+    expected = torch.empty(batch, width, steps, dtype=torch.int64)
+    for row in range(batch):
+        alternatives = []
+        for fork in [-1, *range(steps)]:
+            for sibling in range(1 if fork == -1 else top_k):
+                previous, probability, gain = 0, 1.0, 0.0
+                path = []
+                for step in range(steps):
+                    edges = scores[row, step, previous]
+                    if fork == -1:
+                        walked[row, step] = edges
+                    best = edges.argmax().item()
+                    if step == fork and sibling == best:
+                        break
+                    previous = sibling if step == fork else best
+                    path.append(ids[row, step, previous])
+                    probability *= edges.softmax(0)[previous].item()
+                    if step >= fork:
+                        gain += probability
+                else:
+                    if fork == -1:
+                        expected[row, 0] = torch.stack(path)
+                    else:
+                        alternatives.append((gain, torch.stack(path)))
+        alternatives.sort(key=lambda pair: pair[0], reverse=True)
+        expected[row, 1:] = torch.stack([p for _, p in alternatives[: width - 1]])
+
+    out = torch.empty_like(expected)
+    _build_draft_tree(ids, scores, walked, expected[:, 0], out)
+    torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+def test_draft_tree_graph_replay_uses_updated_edges():
+    ids = torch.tensor([[[11, 12], [21, 22]]], device="cuda")
+    scores = torch.tensor(
+        [[[[2, 1], [2, 1]], [[5, 0], [0, 5]]]], dtype=torch.float32, device="cuda"
+    )
+    greedy = torch.tensor([[11, 21]], device="cuda")
+    out = torch.empty((1, 2, 2), dtype=torch.int64, device="cuda")
+
+    def run():
+        _build_draft_tree(ids, scores, scores[:, :, 0], greedy, out)
+
+    run()
+    assert out.tolist() == [[[11, 21], [12, 22]]]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    scores[:, 0, :, 0].fill_(12)
+    graph.replay()
+    assert out.tolist() == [[[11, 21], [11, 22]]]
 
 
 def test_selector_asks_for_fp32_proposal_logits():

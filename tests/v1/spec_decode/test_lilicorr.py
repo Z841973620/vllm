@@ -404,12 +404,16 @@ def test_lilicorr_config_preserves_architecture():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("probabilistic", [False, True])
-def test_candidate_walk_preserves_conditional_scores_and_padding(probabilistic):
+@pytest.mark.parametrize(
+    "probabilistic,scale", [(False, 1.0), (True, 1.0), (True, 0.6)]
+)
+def test_candidate_walk_preserves_conditional_scores_and_padding(probabilistic, scale):
     """Check the shared sampler's actual q, stale support, and graph padding."""
     device = torch.device("cuda")
     batch, steps, top_k, vocab = 3, 3, 4, 32
-    sampler = CandidateSampler(batch, steps, top_k, device)
+    sampler = CandidateSampler(
+        batch, steps, top_k, device, draft_temperature_scale=scale
+    )
     candidates = (
         torch.arange(steps * top_k, device=device)
         .view(1, steps, top_k)
@@ -454,6 +458,8 @@ def test_candidate_walk_preserves_conditional_scores_and_padding(probabilistic):
         previous = 0
         for step in range(steps):
             realized = scores[row, step, previous]
+            if probabilistic and temperature[state] > 0:
+                realized = realized / scale
             torch.testing.assert_close(sampler.scores[row, step], realized)
             index = (candidates[row, step] == tokens[row, step]).nonzero().item()
             if not probabilistic or temperature[state] == 0:

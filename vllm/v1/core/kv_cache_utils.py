@@ -1125,7 +1125,9 @@ def check_enough_kv_cache_memory(
         # of the specs since grouping may unify them in-place.
         groups = get_kv_cache_groups(vllm_config, dict(kv_cache_spec))
         check_memory = (
-            available_memory - _pool_bytes_per_block(vllm_config, groups)
+            available_memory
+            - (1 + _tree_scratch_blocks(vllm_config, groups))
+            * _pool_bytes_per_block(vllm_config, groups)
             if groups
             else available_memory
         )
@@ -1234,6 +1236,19 @@ def may_override_num_blocks(vllm_config: VllmConfig, num_blocks: int) -> int:
     if vllm_config.cache_config.num_gpu_blocks_override is not None:
         num_blocks = vllm_config.cache_config.num_gpu_blocks_override
     return num_blocks
+
+
+def _tree_scratch_blocks(
+    vllm_config: VllmConfig, groups: list[KVCacheGroupSpec]
+) -> int:
+    spec = vllm_config.speculative_config
+    if spec is None or spec.method != "dflash" or spec.dflash2_tree_width == 1:
+        return 0
+    from vllm.v1.worker.gpu.spec_decode.dflash2.tree_cache import tree_scratch_blocks
+
+    return tree_scratch_blocks(
+        groups, spec.dflash2_tree_width, spec.num_speculative_tokens
+    )
 
 
 def _pool_bytes_per_block(
@@ -2413,6 +2428,15 @@ def generate_scheduler_kv_cache_config(
     # All workers have the same kv_cache_config except layer names, so use
     # an arbitrary one to initialize the scheduler.
     cfg = copy.deepcopy(kv_cache_configs[0])
+    # The worker addresses the entire allocation. The scheduler must never
+    # issue (or hash, preempt or recycle) the private sibling block IDs.
+    if cfg.tree_scratch_blocks:
+        cfg.num_blocks -= cfg.tree_scratch_blocks
+        cfg.tree_scratch_blocks = 0
+        if cfg.num_blocks <= 1:
+            raise ValueError(
+                "No usable KV blocks remain after DFlash2 tree reservation."
+            )
     for group in cfg.kv_cache_groups:
         if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
             # All layers in the UniformTypeKVCacheSpecs have the same type,
@@ -2754,12 +2778,19 @@ def get_kv_cache_configs(
         _limit_interleaved_kv_memory(vllm_config, groups, avail_mem)
         for groups, avail_mem in zip(projected_groups_per_worker, available_memory)
     ]
-    # Reserve the null block BlockPool permanently holds back, so auto-fit and
-    # the capacity check both plan against usable blocks. Allocation below
-    # still uses the full memory.
+    # Reserve the null block and DFlash2 scratch for both auto-fit and the
+    # capacity check. The worker still allocates the full pool.
+    tree_blocks = [
+        _tree_scratch_blocks(vllm_config, groups)
+        for groups in projected_groups_per_worker
+    ]
     check_memory = [
-        avail_mem - _pool_bytes_per_block(vllm_config, groups) if groups else avail_mem
-        for groups, avail_mem in zip(projected_groups_per_worker, available_memory)
+        avail_mem - (1 + reserved) * _pool_bytes_per_block(vllm_config, groups)
+        if groups
+        else avail_mem
+        for groups, avail_mem, reserved in zip(
+            projected_groups_per_worker, available_memory, tree_blocks
+        )
     ]
 
     if vllm_config.model_config.original_max_model_len == -1:
@@ -2807,7 +2838,14 @@ def get_kv_cache_configs(
             min_num_blocks * _pool_bytes_per_block(vllm_config, groups),
         )
 
-    for kv_cache_config in kv_cache_configs:
+    for kv_cache_config, reserved in zip(kv_cache_configs, tree_blocks):
+        kv_cache_config.tree_scratch_blocks = reserved
+        if reserved:
+            logger.info(
+                "DFlash2 tree verification reserved %d of %d GPU KV blocks.",
+                reserved,
+                kv_cache_config.num_blocks,
+            )
         kv_cache_config.kv_tp_replicas = kv_cache_groups_tp_replicas(
             kv_cache_config.kv_cache_groups,
             vllm_config.parallel_config.tensor_parallel_size,

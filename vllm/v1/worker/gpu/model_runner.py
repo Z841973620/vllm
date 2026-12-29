@@ -155,6 +155,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.spec_decode.dflash2.tree import DFlash2Tree
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
     verify_supports_aux_hidden_states_over_pp,
@@ -191,6 +192,8 @@ logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    dflash2_tree: DFlash2Tree | None = None
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -497,6 +500,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     **sampler_kwargs,
                 )
             custom = self.model_state.custom_sampler(self.sampler)
+            if (
+                self.speculative_config is not None
+                and self.speculative_config.method == "dflash"
+                and self.speculative_config.dflash2_tree_width > 1
+                and (custom or custom_logits_processors)
+            ):
+                raise ValueError(
+                    "DFlash2 tree verification requires the standard V2 sampler "
+                    "without custom logits processors."
+                )
 
             if custom:
                 self.vllm_config._check_supports_watermarking(custom_sampler=True)
@@ -792,6 +805,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
+        self.dflash2_tree = None
+        if not is_profiling and kv_cache_config.tree_scratch_blocks:
+            from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
+                DFlash2Speculator,
+            )
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_cache import TreeCache
+
+            assert isinstance(self.speculator, DFlash2Speculator)
+            proposals = self.speculator.tree_draft_tokens
+            assert proposals is not None
+            self.dflash2_tree = DFlash2Tree(
+                proposals,
+                TreeCache(
+                    kv_cache_config,
+                    proposals.shape[1],
+                    proposals.shape[2],
+                    self.kv_caches,
+                    draft_layer_names=self.speculator.draft_attn_layer_names,
+                ),
+                widths=self.speculator.tree_widths,
+            )
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
@@ -1573,6 +1607,40 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return block_tables, slot_mappings
 
+    def _stage_dflash2_primary(
+        self,
+        scheduler_output: SchedulerOutput,
+        state: "BatchReqState",
+        uniform_tok_count: int | None,
+    ) -> tuple[InputBatch, dict[str, Any], dict[str, torch.Tensor]] | None:
+        """Overlap the common one-path graph's staging with the pending draft.
+
+        Tree verification is single-GPU, without LoRA, PCP or microbatching.
+        No target forward is launched until we know the *current* width.
+        If it widens, the regular path overwrites the staging buffers, but
+        must not advance the logical request's Mamba state a second time.
+        """
+        if self.cudagraph_manager is None:
+            return None
+        desc = self.cudagraph_manager.dispatch(
+            1, state.num_tokens, uniform_tok_count, 0, max_query_len=state.num_tokens
+        )
+        if desc.cg_mode != CUDAGraphMode.FULL:
+            return None
+        batch = self.prepare_inputs(scheduler_output, state, desc, 0)
+        tables, slots = self.prepare_attn(batch)
+        self.model_state.preprocess_state(
+            batch, tables, self.kv_cache_config, self.req_states.num_computed_tokens.gpu
+        )
+        metadata = self.model_state.prepare_attn(
+            batch, desc.cg_mode, tables, slots, self.attn_groups, self.kv_cache_config
+        )
+        return (
+            batch,
+            metadata,
+            build_slot_mappings_by_layer(slots, self.kv_cache_config),
+        )
+
     def prepare_dummy_attn(
         self, input_batch: InputBatch, valid_state_slots: bool = False
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
@@ -1754,7 +1822,32 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         batch_req_state, uniform_tok_count = self.gather_batch_req_state(
             scheduler_output, dummy_run
         )
+        tree = self.dflash2_tree
+        tree_logical_batch = None
+        staged_primary = None
+        verify_paths = False
         if batch_req_state is not None:
+            if tree is not None and self.sampler is not None:
+                if tree.eligible(
+                    batch_req_state,
+                    self.sampler,
+                    scheduler_output.has_structured_output_requests,
+                ):
+                    if not is_profile and tree.width_pending():
+                        staged_primary = self._stage_dflash2_primary(
+                            scheduler_output, batch_req_state, uniform_tok_count
+                        )
+                    num_reqs = tree.choose_width(
+                        batch_req_state.req_ids[0], staged=staged_primary is not None
+                    )
+                    verify_paths = num_reqs > 1
+                if verify_paths:
+                    logger.info_once(
+                        "Verifying DFlash2 tree with %d paths of %d draft tokens.",
+                        num_reqs,
+                        tree.depth,
+                    )
+                    batch_req_state = tree.expand(batch_req_state, num_reqs)
             num_toks = batch_req_state.num_tokens
             if batch_req_state.has_prefill:
                 # Varlen decode graphs replay decodes only, and their bound
@@ -1803,26 +1896,51 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
 
         cudagraph_stats = None
-        if not dummy_run:
+        reuse_primary = staged_primary is not None and not verify_paths
+        if not dummy_run and self.observability_config.cudagraph_metrics:
+            cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
+        if reuse_primary:
+            assert staged_primary is not None
+            input_batch = staged_primary[0]
+            block_tables = slot_mappings = None
+        elif not dummy_run:
             # Common case.
             # Prepare all the inputs and copy to the input buffers.
-            if self.observability_config.cudagraph_metrics:
-                cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
             assert batch_req_state is not None
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
+            if verify_paths:
+                assert tree is not None
+                tree_logical_batch = tree.prepare_paths(input_batch)
             block_tables, slot_mappings = self.prepare_attn(input_batch)
             # Mamba "align" pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
             # boundary reset is visible to the attention metadata.
-            self.model_state.preprocess_state(
-                input_batch,
-                block_tables,
-                self.kv_cache_config,
-                self.req_states.num_computed_tokens.gpu,
-            )
+            if staged_primary is None:
+                self.model_state.preprocess_state(
+                    tree_logical_batch
+                    if tree_logical_batch is not None
+                    else input_batch,
+                    block_tables,
+                    self.kv_cache_config,
+                    self.req_states.num_computed_tokens.gpu,
+                )
+            if verify_paths:
+                assert tree is not None
+                # Fork *after* moving the real recurrent state across a block
+                # boundary, but before any layer builds its attention metadata.
+                tree.cache.fork(
+                    block_tables,
+                    slot_mappings,
+                    input_batch.seq_lens,
+                    input_batch.num_reqs,
+                    num_accepted_tokens=getattr(
+                        self.model_state, "num_accepted_tokens_gpu", None
+                    ),
+                    idx_mapping=input_batch.idx_mapping,
+                )
 
             if self.lora_config:
                 # Activate LoRA adapters.
@@ -1886,7 +2004,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         attn_metadata = None
         slot_mappings_by_layer = None
         ubatch_state: UBatchState | None = None
-        if batch_desc.num_ubatches > 1:
+        if reuse_primary:
+            assert staged_primary is not None
+            _, attn_metadata, slot_mappings_by_layer = staged_primary
+        elif batch_desc.num_ubatches > 1:
             assert self.ubatch_runner is not None
             assert block_tables is not None and slot_mappings is not None
             ubatch_state = self.ubatch_runner.prepare(
@@ -2072,6 +2193,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ec_connector_output=ec_connector_output,
             cudagraph_stats=cudagraph_stats,
             num_spec_tokens_to_schedule=scheduler_output.num_spec_tokens_to_schedule,
+            tree_logical_batch=tree_logical_batch,
         )
 
         if not self.is_last_pp_rank:
@@ -2102,6 +2224,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ec_connector_output = self.execute_model_state.ec_connector_output
         cudagraph_stats = self.execute_model_state.cudagraph_stats
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
+        tree_logical_batch = (
+            self.execute_model_state.tree_logical_batch
+            if self.dflash2_tree is not None
+            else None
+        )
         self.execute_model_state = None
 
         if not self.is_last_pp_rank:
@@ -2134,9 +2261,35 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
-        sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output
-        )
+        tree_rows = None
+        if tree_logical_batch is None:
+            sampler_output, num_sampled, num_rejected = self.sample(
+                hidden_states, input_batch, grammar_output
+            )
+        else:
+            from vllm.v1.worker.gpu.spec_decode.dflash2.verification import verify_tree
+
+            assert self.dflash2_tree is not None and self.sampler is not None
+            assert (
+                grammar_output is None
+                or not grammar_output.structured_output_request_ids
+            )
+            sampler_output, winner = verify_tree(
+                self.sampler,
+                self.model.compute_logits(hidden_states[input_batch.logits_indices]),
+                input_batch,
+            )
+            num_sampled = sampler_output.num_sampled
+            num_rejected = sampler_output.num_rejected
+            tree_rows = self.dflash2_tree.commit(
+                input_batch, tree_logical_batch, winner, num_sampled
+            )
+            input_batch = tree_logical_batch
+            hidden_states = hidden_states.index_select(0, tree_rows)
+            if aux_hidden_states is not None:
+                aux_hidden_states = [
+                    states.index_select(0, tree_rows) for states in aux_hidden_states
+                ]
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2231,6 +2384,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
+            if tree_rows is not None:
+                spec_hidden_states = (
+                    hidden_states
+                    if spec_hidden_states is draft_hidden_states
+                    else spec_hidden_states.index_select(0, tree_rows)
+                )
             if isinstance(self.sampler, GPUWatermarkSampler):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
@@ -2254,6 +2413,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
+            if self.dflash2_tree is not None:
+                self.dflash2_tree.record(input_batch, num_spec_tokens)
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
@@ -2344,6 +2505,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.cudagraph_manager = None
         self.fast_prefill = None
         self.pooling_runner = None
+        self.dflash2_tree = None
         if hasattr(self, "kv_caches"):
             self.kv_caches.clear()
         if hasattr(self, "attn_groups"):
@@ -2411,6 +2573,7 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     num_spec_tokens_to_schedule: int
+    tree_logical_batch: InputBatch | None = None
 
 
 class BatchReqState(NamedTuple):

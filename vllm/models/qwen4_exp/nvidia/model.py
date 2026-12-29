@@ -378,6 +378,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         query_start_loc: torch.Tensor | None,
         ngram_context: torch.Tensor | None,
+        attn_input_taps: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, BlockOutput, torch.Tensor]:
         if prev_block_output is None:
             assert prev_injection is None
@@ -411,6 +412,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if self.use_hc_sequence_parallel:
             # Positions retain the full token axis for both text and MRoPE inputs.
             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+        if attn_input_taps is not None:
+            # This is the trained feature after PLE, HC mixing and SP gather.
+            # Keep the tensor itself. Neither attention path mutates its input.
+            attn_input_taps.append(block_input)
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
         elif self.layer_type in _QSA_LAYER_TYPES:
@@ -574,6 +579,9 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             self.hyper_connection_mixer = None
 
         spec_config = vllm_config.speculative_config
+        self._use_hc_mix = (
+            getattr(spec_config, "dflash2_aux_hidden_state", None) == "hc_mix"
+        )
         # MTP HC multi-stream outputs: when speculative method=="mtp" and the
         # model uses HC with hc_count>1, retain the pre-final-mixer multi-stream
         # hidden state [T, hc_count*H] so the MTP drafter can feed a real
@@ -625,15 +633,29 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             raise RuntimeError("PLE inputs were not prepared")
         ple.start_prefetch(input_ids, query_start_loc, ngram_context)
 
+    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        if self._use_hc_mix and (
+            not layers
+            or any(
+                type(i) is not int or not 0 <= i <= self.config.num_hidden_layers
+                for i in layers
+            )
+            or tuple(sorted(set(layers))) != layers
+        ):
+            raise ValueError(
+                "DFlash2 hc_mix requires strictly increasing layer boundaries "
+                f"in [0, {self.config.num_hidden_layers}], got {layers}."
+            )
+        super()._set_aux_hidden_state_layers(layers)
+
     def _aux_hidden_stream_mean(
         self, multi_stream_hidden: torch.Tensor
     ) -> torch.Tensor:
         """Reduce a materialized multi-stream HC hidden state to the single
         stream DFlash/EAGLE3 drafters consume.
 
-        Stream mean over ``hc_count``, matching the fork's deepseek_v4 mhc
-        aux convention. If a drafter was distilled against a different
-        reduction, this is the single place to flip it.
+        Legacy drafters consume the mean over ``hc_count``. Drafters trained
+        on hc_mix instead capture the next attention input directly.
         """
         hc_count = self.config.hc_count
         if hc_count == 1:
@@ -701,6 +723,9 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                     query_start_loc,
                     ngram_context,
                 )
+            # DFlash target layer L is boundary L+1. For hc_mix, capture
+            # that boundary on entry to L+1, before attention runs.
+            capture_mix = self._use_hc_mix and layer_idx in self.aux_hidden_state_layers
             hidden_states, block_output, injection = layer(
                 hidden_states=hidden_states,
                 prev_block_output=block_output,
@@ -709,6 +734,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 input_ids=input_ids,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
+                attn_input_taps=aux_hidden_states if capture_mix else None,
             )
             if deepstack_input_embeds is not None and layer_idx < len(
                 deepstack_input_embeds
@@ -736,7 +762,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 injection = None
                 hidden_states = hidden_states + deepstack_embed
 
-            if layer_idx + 1 in self.aux_hidden_state_layers:
+            if not self._use_hc_mix and layer_idx + 1 in self.aux_hidden_state_layers:
                 # EAGLE3/DFlash aux state: materialize this boundary's delayed
                 # HC combine on demand, then reduce the multi-stream state to
                 # the single stream the drafter's fc consumes.
@@ -792,6 +818,11 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             # this tensor is needed by the final mixer regardless).
             num_tokens = multi_hidden.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        if (
+            self._use_hc_mix
+            and self.config.num_hidden_layers in self.aux_hidden_state_layers
+        ):
+            aux_hidden_states.append(sample_hidden_states)
         aux_hidden_states = remote_aux + aux_hidden_states
         if aux_hidden_states:
             return sample_hidden_states, aux_hidden_states
