@@ -55,6 +55,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 from vllm.model_executor.layers.mamba.ops.gather_initial_states import (
     gather_initial_states,
 )
+from vllm.model_executor.layers.mamba.ops.scatter_states import scatter_states
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
 from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
@@ -2106,8 +2107,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     cu_seqlens=non_spec_query_start_loc,
                     recurrent_rows=plan.rows,
                 )
-            # Init cache
-            ssm_state[prefill_state_indices] = last_recurrent_state.to(ssm_state.dtype)
+            # All prefill backends here return dense rows, including FlashInfer.
+            # Scatter only real requests into the shared state cache.
+            scatter_states(ssm_state, last_recurrent_state, prefill_state_indices)
 
             if split_non_spec and prefill_out is not None:
                 core_attn_out[:num_decode_tokens] = core_attn_out_decode.squeeze(0)

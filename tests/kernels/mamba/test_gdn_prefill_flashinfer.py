@@ -22,10 +22,33 @@ from vllm.model_executor.layers.mamba.checkpoint import (  # noqa: E402
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     fi_chunk_gated_delta_rule,
 )  # noqa: E402
+from vllm.model_executor.layers.mamba.ops.scatter_states import (  # noqa: E402
+    scatter_states,
+)
 from vllm.v1.attention.backends.gdn_attn import (  # noqa: E402
     plan_flashinfer_checkpoints,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_gdn_prefill_scatter_skips_dummy_rows():
+    # A strided block-table column, repeated null slots and a padded page stride.
+    indices = torch.tensor(
+        [NULL_BLOCK_ID, 2, NULL_BLOCK_ID, 1], device="cuda", dtype=torch.int32
+    )
+    indices = torch.stack((indices, indices), dim=1)[:, 0]
+    cache = torch.full((4, 2, 32, 64), -1, device="cuda", dtype=torch.bfloat16)
+    state = cache[:, :1]
+    src = torch.randn((4, 1, 32, 64), device="cuda", dtype=torch.float32)
+    src[::2] = float("nan")
+    expected = cache.clone()
+    expected[2, :1] = src[1]
+    expected[1, :1] = src[3]
+
+    scatter_states(state, src, indices)
+
+    torch.testing.assert_close(cache, expected, rtol=0, atol=0)
 
 
 def test_flashinfer_gdn_prefill_uses_int64_cu_seqlens(monkeypatch):
