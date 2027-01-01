@@ -79,7 +79,7 @@ _MSG_END_RE = re.compile(r"<\|eom\|>|<\|eot\|>")
 
 # Recipients whose bodies are NOT tool calls.
 _REASONING_RECIPIENT = "self"
-_USER_RECIPIENT = "user"
+_CONTENT_RECIPIENTS = (None, "user", "commentary")
 
 # Structural markers that must never reach the client. A streamed body is held
 # back by up to len(marker)-1 characters so a marker split across two chunks is
@@ -253,9 +253,7 @@ class MuseGlimmerToolParser(ToolParser):
         bodies = [
             body
             for rcpt, body, _closed in _iter_messages(text)
-            if rcpt is not None
-            and rcpt != _REASONING_RECIPIENT
-            and rcpt != _USER_RECIPIENT
+            if rcpt != _REASONING_RECIPIENT and rcpt not in _CONTENT_RECIPIENTS
         ]
         if bodies:
             return "\n".join(bodies)
@@ -287,7 +285,7 @@ class MuseGlimmerToolParser(ToolParser):
             if rcpt == _REASONING_RECIPIENT:
                 reasoning_parts.append(body)
                 reasoning_open = not closed
-            elif rcpt is None or rcpt == _USER_RECIPIENT:
+            elif rcpt in _CONTENT_RECIPIENTS:
                 content_parts.append(body)
                 content_open = not closed
         return (

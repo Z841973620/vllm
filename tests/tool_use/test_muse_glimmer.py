@@ -153,6 +153,14 @@ def test_plain_answer_yields_no_tool_calls():
     assert not out.tools_called
 
 
+def test_commentary_keeps_quoted_invokes_out_of_tool_calls():
+    note = 'Example: <atem:invoke name="quoted"></atem:invoke>'
+    raw = f"to=commentary<|message|>{note}<|eom|>" + _call("weather.get")
+    out = T.extract_tool_calls(raw, _NO_REQ)
+    assert out.content == note
+    assert [call.function.name for call in out.tool_calls] == ["weather.get"]
+
+
 def test_json_object_array_and_bool_params_decode():
     raw = (
         "<|start|>assistant to=api.call<|message|>"

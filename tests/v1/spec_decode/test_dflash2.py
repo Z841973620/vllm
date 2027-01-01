@@ -6,10 +6,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.model_executor.models.qwen3_dflash import (
-    _add_global_draft_layer_exclusions,
-)
+from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Model
 from vllm.model_executor.models.qwen3_dflash2 import _grouped_conv, _score_edges
+from vllm.model_executor.models.utils import map_draft_quant_config
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
@@ -101,7 +100,7 @@ def test_draft_quant_exclusions_include_global_layer_indices():
         ]
     )
 
-    _add_global_draft_layer_exclusions(quant_config, 88, 5)
+    map_draft_quant_config(quant_config, DFlashQwen3Model.hf_to_vllm_mapper, "", 88, 5)
 
     assert "layers.88.mlp_conv*" in quant_config.exclude_modules
     assert "*layers.92.self_attn.q_proj" in quant_config.exclude_modules

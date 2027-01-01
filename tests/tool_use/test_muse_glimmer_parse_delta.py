@@ -32,6 +32,7 @@ _FRAMING = [
     "<|eot|>",
     "to=self",
     "to=user",
+    "to=commentary",
     "<atem:",
 ]
 
@@ -62,8 +63,8 @@ def parser_cls():
     )
 
 
-def _drive(parser_cls, tok, gen_text, req=None):
-    """Feed gen_text token-by-token through parse_delta (as serving does)."""
+def _drive(parser_cls, tok, gen_text, req=None, chunk=1):
+    """Feed token chunks through the serving parser."""
     from vllm.parser.abstract_parser import StreamState
 
     if req is None:
@@ -73,13 +74,14 @@ def _drive(parser_cls, tok, gen_text, req=None):
     prompt_ids = tok.encode(PROMPT, add_special_tokens=False)
     gen_ids = tok.encode(gen_text, add_special_tokens=False)
     reasoning, content, tools = [], [], []
-    for i, tid in enumerate(gen_ids):
+    for i in range(0, len(gen_ids), chunk):
+        ids = gen_ids[i : i + chunk]
         dm = parser.parse_delta(
-            tok.decode([tid]),
-            [tid],
+            tok.decode(ids),
+            ids,
             req,
             prompt_token_ids=prompt_ids if i == 0 else None,
-            finished=(i == len(gen_ids) - 1),
+            finished=i + chunk >= len(gen_ids),
         )
         if dm is None:
             continue
@@ -127,6 +129,50 @@ def test_parse_delta_content_only(parser_cls, tok):
     _assert_no_framing(content)
     assert content == "Just a direct answer.", repr(content)
     assert tools == []
+
+
+@pytest.mark.parametrize("chunk", [1, 7, 10_000])
+@pytest.mark.parametrize("call_tool", [False, True])
+def test_commentary_survives_channel_changes(parser_cls, tok, chunk, call_tool):
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "weather.get"}}],
+    )
+    raw = (
+        " to=self<|message|>Plan.<|eom|>"
+        "<|start|>assistant to=commentary<|message|>Checking. <|eom|>"
+    )
+    if call_tool:
+        raw += (
+            "<|start|>assistant to=weather.get<|message|>"
+            '<atem:function_calls><atem:invoke name="weather.get"></atem:invoke>'
+            "</atem:function_calls><|eom|>"
+        )
+    else:
+        raw += "<|start|>assistant to=user<|message|>Done.<|eot|>"
+    content = "Checking. " if call_tool else "Checking. Done."
+    names = ["weather.get"] if call_tool else []
+    reasoning, parsed, calls = parser_cls(tok).parse(raw, request, True)
+    assert (reasoning, parsed) == ("Plan.", content)
+    assert [call.name for call in calls or []] == names
+    reasoning, streamed, tools = _drive(parser_cls, tok, raw, request, chunk)
+    assert (reasoning, streamed) == ("Plan.", content)
+    assert [name for _, name, _ in tools] == names
+
+
+def test_counts_only_self_reasoning(tok):
+    from vllm.reasoning.muse_glimmer_reasoning_parser import MuseGlimmerReasoningParser
+
+    raw = (
+        " to=self<|message|>Plan.<|eom|>"
+        "<|start|>assistant to=commentary<|message|>Checking.<|eom|>"
+        "<|start|>assistant<|message|>Done.<|eot|>"
+    )
+    ids = tok.encode(raw, add_special_tokens=False)
+    count = MuseGlimmerReasoningParser(tok).count_reasoning_tokens(ids)
+    assert count == len(tok.encode("Plan.", add_special_tokens=False))
 
 
 def test_parse_delta_tool_call(parser_cls, tok):

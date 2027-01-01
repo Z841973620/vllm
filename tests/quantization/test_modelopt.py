@@ -367,6 +367,42 @@ def test_modelopt_mixed_precision_does_not_quantize_unlisted_fused_sibling():
     assert config._resolve_quant_algo("model.layers.0.linear_attn.in_proj_ba") is None
 
 
+@pytest.mark.parametrize("prefix", ["", "model"])
+@pytest.mark.parametrize("offset", [0, 1, 52])
+def test_modelopt_draft_quantization_uses_runtime_names(prefix, offset):
+    from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Model
+    from vllm.model_executor.models.utils import map_draft_quant_config
+
+    layers = {
+        "encoder.fc": {"quant_algo": "FP8"},
+        "encoder.fcx": {"quant_algo": "FP8"},
+        "midlayer.mlp.gate_proj": {"quant_algo": "FP8"},
+        "layers.1.self_attn.q_proj": {"quant_algo": "FP8"},
+    }
+    config = _mixed_precision_config(layers)
+    config.exclude_modules = [
+        "layers.0.mlp_conv*",
+        "*layers.2.self_attn.k_proj",
+        "lilicorr.layers.0.mlp.0",
+    ]
+    map_draft_quant_config(
+        config, DFlashQwen3Model.hf_to_vllm_mapper, prefix, offset, 3
+    )
+
+    root = f"{prefix}." if prefix else ""
+    assert config.quantized_layers == {
+        f"{root}fc": layers["encoder.fc"],
+        f"{root}encoder.fcx": layers["encoder.fcx"],
+        f"{root}layers.{offset}.mlp.gate_proj": layers["midlayer.mlp.gate_proj"],
+        f"{root}layers.{offset + 1}.self_attn.q_proj": layers[
+            "layers.1.self_attn.q_proj"
+        ],
+    }
+    assert config.is_layer_excluded(f"{root}layers.{offset}.mlp_conv.weight")
+    assert config.is_layer_excluded(f"{root}layers.{offset + 2}.self_attn.k_proj")
+    assert f"{root}lilicorr.layers.0.mlp.0" in config.exclude_modules
+
+
 def test_modelopt_mixed_precision_composes_gemma4_mappers():
     from vllm.model_executor.models.gemma4 import Gemma4ForCausalLM
     from vllm.model_executor.models.gemma4_mm import (

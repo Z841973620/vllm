@@ -650,6 +650,13 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
     def mm_processor(self):
         return self.mm_registry.create_processor(self.model_config)
 
+    @cached_property
+    def video_io_defaults(self) -> dict[str, Any]:
+        """Read model-specific sampling defaults only for video requests."""
+        if not self._model_config.is_multimodal_model:
+            return {}
+        return self.mm_processor.info.get_video_frame_limits()
+
     @property
     def video_processor_name(self) -> str | None:
         return get_video_processor_cls_name(self.model_config)
@@ -1168,6 +1175,7 @@ class MultiModalContentParser(BaseMultiModalContentParser):
             self._connector.fetch_video(
                 video_url=video_url,
                 video_processor=self._tracker.video_processor_name,
+                video_io_defaults=self._tracker.video_io_defaults,
             )
             if video_url
             else None
@@ -1389,6 +1397,7 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
             await self._connector.fetch_video_async(
                 video_url,
                 video_processor=self._tracker.video_processor_name,
+                video_io_defaults=self._tracker.video_io_defaults,
             )
             if video_url
             else None

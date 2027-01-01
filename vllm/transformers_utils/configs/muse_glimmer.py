@@ -141,6 +141,7 @@ class MuseGlimmerVisionConfig(PreTrainedConfig):
         intermediate_size: int = 8960,
         hidden_act: str = "gelu",
         merge_kernel_size: int = 2,
+        merge_size: int | None = None,
         rope_parameters: dict | None = None,
         max_position_embeddings: int = 32 * 32,
         output_dim: int = 6144,
@@ -159,7 +160,8 @@ class MuseGlimmerVisionConfig(PreTrainedConfig):
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.hidden_act = hidden_act
-        self.merge_kernel_size = merge_kernel_size
+        self.merge_size = merge_kernel_size if merge_size is None else merge_size
+        self.merge_kernel_size = self.merge_size
         self.rope_parameters = rope_parameters
         self.max_position_embeddings = max_position_embeddings
         self.output_dim = output_dim
@@ -311,6 +313,8 @@ class MuseGlimmerConfig(PreTrainedConfig):
         vision_config: dict | MuseGlimmerVisionConfig | None = None,
         image_token_id: int = 200092,
         video_token_id: int = 200091,
+        out_hidden_size: int | None = None,
+        projector_hidden_size: int | None = None,
         **kwargs,
     ) -> None:
         # Detect + fold a flat config into nested text/vision before building
@@ -338,6 +342,17 @@ class MuseGlimmerConfig(PreTrainedConfig):
         else:
             self.vision_config = vision_config
 
+        # Legacy exports store projector sizes in the vision config.
+        self.out_hidden_size = (
+            self.vision_config.output_dim
+            if out_hidden_size is None
+            else out_hidden_size
+        )
+        self.projector_hidden_size = (
+            self.vision_config.adapter_dim
+            if projector_hidden_size is None
+            else projector_hidden_size
+        )
         self.image_token_id = image_token_id
         self.video_token_id = video_token_id
         self.patch_token_id = image_token_id

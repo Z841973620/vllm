@@ -26,11 +26,12 @@ from vllm.reasoning.abs_reasoning_parsers import ReasoningParser
 
 _EOM = "<|eom|>"
 _EOT = "<|eot|>"
+_SELF_HEADER_RE = re.compile(r"to=self\s*$")
 _FUNCTION_CALLS_OPEN = "<atem:function_calls>"
 _REASONING_OPEN = "to=self<|message|>"
 _ASSISTANT_TURN_OPEN = "<|start|>assistant"
 # A channel header: ``to=<recipient><|message|>`` where recipient is ``self``
-# (reasoning), ``user`` (final answer) or ``<tool>[.<fn>]`` (tool call).
+# (reasoning), user or commentary (visible), or a tool name.
 _CHANNEL_HEADER_RE = re.compile(r"to=(?P<recipient>[^\s<]+)<\|message\|>")
 _HEADER_PAT = r"to=[^\s<]+<\|message\|>"
 # Collapse the gap between reasoning blocks so multiple to=self spans join.
@@ -39,7 +40,8 @@ _COLLAPSE_RE = re.compile(
 )
 _REASONING_RE = re.compile(r"to=self<\|message\|>(.*?)<\|eom\|>", re.DOTALL)
 _CONTENT_RE = re.compile(
-    r"to=user<\|message\|>(.*?)(?=<\|eot\|>|<\|eom\|>|$)", re.DOTALL
+    r"to=(?:user|commentary)<\|message\|>(.*?)(?=<\|eot\|>|<\|eom\|>|$)",
+    re.DOTALL,
 )
 # Strip a CLOSED reasoning span (header .. <|eom|>).
 _STRIP_REASONING_RE = re.compile(
@@ -121,6 +123,7 @@ class MuseGlimmerReasoningParser(ReasoningParser):
         self._emitted_reasoning: str = ""
         self._emitted_content: str = ""
         self._tool_handoff_done: bool = False
+        self._marker_ids: tuple[int | None, set[int]] | None = None
 
     def adjust_request(
         self, request: ChatCompletionRequest | ResponsesRequest
@@ -137,8 +140,8 @@ class MuseGlimmerReasoningParser(ReasoningParser):
 
     def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
         """Whether the model has left reasoning and opened a TOOL channel.
-        A ``to=user`` answer is NOT a reason to leave the reasoning phase -- this
-        parser surfaces that content itself. Only a real tool channel switches
+        This parser surfaces user and commentary messages itself.
+        Only a real tool channel switches
         the ``DelegatingParser`` phase machine over to the tool parser.
         Both closed and unterminated reasoning spans are stripped before the
         check, so an ``<atem:invoke>`` the model merely echoes inside its CoT
@@ -161,6 +164,29 @@ class MuseGlimmerReasoningParser(ReasoningParser):
         # path uses extract_reasoning() for the final split.
         return []
 
+    def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
+        """Count tokens inside self messages, excluding headers and boundaries."""
+        if self._marker_ids is None:
+            vocab = self.vocab
+            boundaries = {vocab[m] for m in (_EOM, _EOT, "<|start|>") if m in vocab}
+            self._marker_ids = (vocab.get("<|message|>"), boundaries)
+        message_id, boundary_ids = self._marker_ids
+        if message_id is None:
+            return 0
+        count = header_start = 0
+        in_reasoning = False
+        for i, token_id in enumerate(token_ids):
+            if token_id == message_id:
+                header = self.model_tokenizer.decode(list(token_ids[header_start:i]))
+                in_reasoning = _SELF_HEADER_RE.search(header) is not None
+                header_start = i + 1
+            elif token_id in boundary_ids:
+                in_reasoning = False
+                header_start = i + 1
+            elif in_reasoning:
+                count += 1
+        return count
+
     @classmethod
     def _scoped_turn(cls, text: str) -> str:
         """Current assistant turn with reasoning spans removed."""
@@ -180,7 +206,7 @@ class MuseGlimmerReasoningParser(ReasoningParser):
         """
         scoped = cls._scoped_turn(text)
         for match in _CHANNEL_HEADER_RE.finditer(scoped):
-            if match.group("recipient") not in ("self", "user"):
+            if match.group("recipient") not in ("self", "user", "commentary"):
                 return scoped[match.start() :]
         return ""
 
@@ -215,7 +241,7 @@ class MuseGlimmerReasoningParser(ReasoningParser):
                 reasoning_parts.append(body)
             elif (
                 # Never surface tool XML echoed into a user channel.
-                recipient == "user"
+                recipient in ("user", "commentary")
                 and _FUNCTION_CALLS_OPEN not in body
                 and "<atem:invoke" not in body
             ):
@@ -233,8 +259,8 @@ class MuseGlimmerReasoningParser(ReasoningParser):
     ) -> str | None:
         """Promote un-surfaced content when the stream ends mid-reasoning.
         ``DelegatingParser.finalize_generation`` calls this when
-        ``reasoning_ended`` is still False. Returns only the channel-classified
-        ``to=user`` body, and only the portion not already streamed.
+        ``reasoning_ended`` is still False. Return the unstreamed portion of
+        the user and commentary messages.
         """
         _, content_body = self._classify_bodies(previous_text)
         remainder = content_body[len(self._emitted_content) :]
@@ -264,9 +290,9 @@ class MuseGlimmerReasoningParser(ReasoningParser):
         remainder = _STRIP_OPEN_REASONING_RE.sub("", remainder)
         if "<atem:invoke" in remainder or _FUNCTION_CALLS_OPEN in remainder:
             return reasoning, (remainder or None)
-        content_match = _CONTENT_RE.search(model_output)
-        if content_match:
-            content = content_match.group(1) or None
+        content_bodies = _CONTENT_RE.findall(model_output)
+        if content_bodies:
+            content = "".join(content_bodies) or None
         elif _REASONING_OPEN in model_output:
             content = None
         else:
@@ -317,6 +343,9 @@ class MuseGlimmerReasoningParser(ReasoningParser):
                 handoff = remainder
                 self._tool_handoff_done = True
         if handoff:
+            # The tool parser owns the entire transition delta.
+            if content_delta:
+                handoff = f"to=commentary<|message|>{content_delta}<|eom|>{handoff}"
             return DeltaMessage(reasoning=reasoning_delta or None, content=handoff)
         if reasoning_delta and content_delta:
             return DeltaMessage(reasoning=reasoning_delta, content=content_delta)

@@ -471,6 +471,10 @@ class BaseProcessingInfo:
         """
         return self.ctx.get_hf_processor(**kwargs)
 
+    def get_video_frame_limits(self) -> dict[str, Any]:
+        """Optional loader defaults. Preserve the existing policy unless opted in."""
+        return {}
+
     def get_supported_mm_processor_kwargs(self) -> dict[str, set[str]]:
         """Return supported kwarg names for each HF processor kwargs scope."""
         processor = self.get_hf_processor()
