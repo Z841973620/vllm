@@ -367,6 +367,40 @@ def test_resolve_chat_template_kwargs_with_template_name():
     [
         (
             """
+            {% macro render_content(parts) %}
+              {% for part in parts %}{{ part.type }}{% endfor %}
+            {% endmacro %}
+            {% set ns = namespace() %}
+            {% set ns.rest = messages[1:] %}
+            {% for message in ns.rest %}
+              {{ render_content(message['content']) }}
+            {% endfor %}
+            """,
+            "openai",
+        ),
+        (
+            """
+            {% set ns = namespace(rest=messages) %}
+            {% set items = ns['rest'] %}
+            {% set ns.rest = items %}
+            {% for message in items %}
+              {% for part in message.content %}{{ part.type }}{% endfor %}
+            {% endfor %}
+            """,
+            "openai",
+        ),
+        (
+            """
+            {% set ns = namespace(other=[]) %}
+            {% set ns.rest = messages %}
+            {% for tool in ns.other %}
+              {% for part in tool.content %}{{ part.type }}{% endfor %}
+            {% endfor %}
+            """,
+            "string",
+        ),
+        (
+            """
             {% macro render_message(role, message_content) %}
               {% for item in message_content %}{{ item['type'] }}{% endfor %}
             {% endmacro %}
@@ -418,8 +452,20 @@ def test_resolve_chat_template_kwargs_with_template_name():
     ],
 )
 def test_detect_content_format(chat_template, expected_format):
-    """Detect content format when content is passed through a macro."""
+    """Detect message content across loops, macros, and namespace aliases."""
     assert _detect_content_format(chat_template, default="string") == expected_format
+
+
+@pytest.mark.parametrize("given_format", ["openai", "string"])
+def test_explicit_content_format_skips_detection(given_format):
+    from unittest.mock import MagicMock, patch
+
+    with patch("vllm.renderers.hf._resolve_chat_template_content_format") as detect:
+        result = resolve_chat_template_content_format(
+            None, None, given_format, MagicMock(), model_config=MagicMock()
+        )
+    assert result == given_format
+    detect.assert_not_called()
 
 
 # NOTE: Qwen2-Audio default chat template is specially defined inside

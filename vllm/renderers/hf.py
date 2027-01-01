@@ -321,6 +321,10 @@ def resolve_chat_template(
 
 
 def _is_var_access(node: jinja2.nodes.Node, varname: str) -> bool:
+    if "." in varname:
+        namespace, attr = varname.split(".", 1)
+        return _is_attr_access(node, namespace, attr)
+
     if isinstance(node, jinja2.nodes.Name):
         return node.ctx == "load" and node.name == varname
 
@@ -361,26 +365,40 @@ def _is_var_or_elems_access(
     return _is_attr_access(node, varname, key) if key else _is_var_access(node, varname)
 
 
+def _iter_assignment_sources(assignment: jinja2.nodes.Assign):
+    target, value = assignment.target, assignment.node
+    # Jinja writes ns.rest as NSRef but reads it as Getattr or Getitem.
+    if isinstance(target, jinja2.nodes.NSRef):
+        yield f"{target.name}.{target.attr}", value
+    elif isinstance(target, jinja2.nodes.Name):
+        if isinstance(value, jinja2.nodes.Call) and _is_var_access(
+            value.node, "namespace"
+        ):
+            for kwarg in value.kwargs:
+                yield f"{target.name}.{kwarg.key}", kwarg.value
+        else:
+            yield target.name, value
+
+
 def _iter_nodes_assign_var_or_elems(root: jinja2.nodes.Node, varname: str):
     # Global variable that is implicitly defined at the root
     yield root, varname
 
     # Iterative BFS
+    assignments = [
+        (assignment, name, value)
+        for assignment in root.find_all(jinja2.nodes.Assign)
+        for name, value in _iter_assignment_sources(assignment)
+    ]
     related_varnames = deque([varname])
+    seen = {varname}
     while related_varnames:
         related_varname = related_varnames.popleft()
-
-        for assign_ast in root.find_all(jinja2.nodes.Assign):
-            lhs = assign_ast.target
-            rhs = assign_ast.node
-
-            if _is_var_or_elems_access(rhs, related_varname):
-                assert isinstance(lhs, jinja2.nodes.Name)
-                yield assign_ast, lhs.name
-
-                # Avoid infinite looping for self-assignment
-                if lhs.name != related_varname:
-                    related_varnames.append(lhs.name)
+        for assignment, name, value in assignments:
+            if name not in seen and _is_var_or_elems_access(value, related_varname):
+                seen.add(name)
+                yield assignment, name
+                related_varnames.append(name)
 
 
 # NOTE: The proper way to handle this is to build a CFG so that we can handle
@@ -394,10 +412,11 @@ def _iter_nodes_assign_messages_item(root: jinja2.nodes.Node):
     for loop_ast in root.find_all(jinja2.nodes.For):
         loop_iter = loop_ast.iter
         loop_target = loop_ast.target
+        if not isinstance(loop_target, jinja2.nodes.Name):
+            continue
 
         for varname in messages_varnames:
             if _is_var_or_elems_access(loop_iter, varname):
-                assert isinstance(loop_target, jinja2.nodes.Name)
                 yield loop_ast, loop_target.name
                 break
 
@@ -448,10 +467,11 @@ def _iter_nodes_assign_content_item(root: jinja2.nodes.Node):
     for loop_ast in root.find_all(jinja2.nodes.For):
         loop_iter = loop_ast.iter
         loop_target = loop_ast.target
+        if not isinstance(loop_target, jinja2.nodes.Name):
+            continue
 
         for varname in message_varnames:
             if _is_var_or_elems_access(loop_iter, varname, "content"):
-                assert isinstance(loop_target, jinja2.nodes.Name)
                 yield loop_ast, loop_target.name
                 break
         else:
@@ -463,7 +483,6 @@ def _iter_nodes_assign_content_item(root: jinja2.nodes.Node):
                 and macro_content_params_for_loop is not None
                 and loop_iter.name in macro_content_params_for_loop
             ):
-                assert isinstance(loop_target, jinja2.nodes.Name)
                 yield loop_ast, loop_target.name
                 continue
 
@@ -472,7 +491,6 @@ def _iter_nodes_assign_content_item(root: jinja2.nodes.Node):
                 and isinstance(loop_iter, jinja2.nodes.Name)
                 and loop_iter.name == "content"
             ):
-                assert isinstance(loop_target, jinja2.nodes.Name)
                 yield loop_ast, loop_target.name
 
 
@@ -637,6 +655,9 @@ def resolve_chat_template_content_format(
     *,
     model_config: ModelConfig,
 ) -> ChatTemplateContentFormat:
+    if given_format != "auto":
+        return given_format
+
     detected_format = _resolve_chat_template_content_format(
         chat_template,
         tools,
@@ -644,24 +665,12 @@ def resolve_chat_template_content_format(
         model_config=model_config,
     )
 
-    if given_format == "auto":
-        logger.info_once(
-            "Detected the chat template content format to be '%s'. "
-            "You can set `--chat-template-content-format` to override this.",
-            detected_format,
-        )
-    elif given_format != detected_format:
-        logger.warning_once(
-            "You specified `--chat-template-content-format %s` "
-            "which is different from the detected format '%s'. "
-            "If our automatic detection is incorrect, please consider "
-            "opening a GitHub issue so that we can improve it: "
-            "https://github.com/vllm-project/vllm/issues/new/choose",
-            given_format,
-            detected_format,
-        )
-
-    return detected_format if given_format == "auto" else given_format
+    logger.info_once(
+        "Detected the chat template content format to be '%s'. "
+        "You can set `--chat-template-content-format` to override this.",
+        detected_format,
+    )
+    return detected_format
 
 
 # adapted from https://github.com/huggingface/transformers/blob/v4.56.2/src/transformers/utils/chat_template_utils.py#L398-L412
