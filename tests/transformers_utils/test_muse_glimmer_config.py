@@ -19,7 +19,7 @@ silent-wrong-output bug:
 import math
 from typing import Any
 
-from vllm.model_executor.models.muse_glimmer import (
+from vllm.models.muse_glimmer.common.model import (
     _muse_glimmer_query_prescale,
     _muse_glimmer_use_attn_output_gate,
     _muse_glimmer_use_qk_norm,

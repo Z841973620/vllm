@@ -83,11 +83,14 @@ steps:
       - tests/compile/correctness_e2e/test_attn_quant.py
       - vllm/model_executor/kernels/linear/
       - vllm/model_executor/models/llama.py
+      - vllm/model_executor/models/muse_glimmer.py
+      - vllm/models/muse_glimmer/
       commands:
       - amd-smi
       # MLA static FP8 and distributed AR/RMS are owned by the existing ROCm jobs.
       - pytest -v -s tests/compile/passes/test_fusion_attn.py tests/compile/passes/test_silu_mul_quant_fusion.py tests/compile/passes/test_silu_mul_quant_manual_fusion.py
       - pytest -v -s tests/compile/correctness_e2e/test_attn_quant.py
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/compile/passes/test_muse_glimmer_sandwich_norm_fusion.py
 
 - label: ":nvidia: (H100) Fusion E2E Quick"
   key: fusion-e2e-quick-h100

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from dataclasses import dataclass
 from enum import Enum
 from fnmatch import fnmatch
@@ -1993,6 +1993,21 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             mxfp8_config=mxfp8_config,
         )
 
+    def get_linear_format(self, prefix: str) -> Hashable:
+        """The layer's `quantized_layers` entry; None for unquantized layers."""
+        if self.is_layer_excluded(prefix):
+            return None
+        for candidate in self._quantized_layer_prefix_candidates(prefix):
+            if candidate in self.quantized_layers:
+                info = self.quantized_layers[candidate]
+                return tuple(
+                    sorted(
+                        (key, value.upper() if isinstance(value, str) else str(value))
+                        for key, value in info.items()
+                    )
+                )
+        return None
+
     def _resolve_quant_algo(self, prefix: str) -> str | None:
         """Look up the quant_algo for a vLLM-side layer prefix.
 
@@ -2346,6 +2361,12 @@ class KNvfp4Static(QuantKeyScheme):
                 "ignore list."
             )
         if torch.unique(layer.weight_scale_2).numel() != 1:
+            if getattr(layer, "requires_shared_weight_global_scale", False):
+                raise ValueError(
+                    f"NVFP4 layer {layer.prefix!r} fuses slices with different "
+                    "global weight scales (weight_scale_2); export them with a "
+                    "shared amax."
+                )
             logger.warning_once(
                 "In NVFP4 linear, the global weight scale differs across "
                 "parallel layers (e.g. q_proj, k_proj, v_proj). This will "

@@ -94,6 +94,8 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "KimiLinearForCausalLM",
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
+        "MuseGlimmerForCausalLM",
+        "MuseGlimmerForConditionalGeneration",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
         "Qwen4MoeForConditionalGeneration",
@@ -118,7 +120,14 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         # FULL_AND_PIECEWISE then dies at capture unless breakable CUDA
         # graphs are on. Enable this architecture so the published AMD
         # recipe can start.
-        return frozenset({"DeepseekV41ForCausalLM"})
+        # Glimmer uses dedicated decoder kernels on ROCm as well as CUDA.
+        return frozenset(
+            {
+                "DeepseekV41ForCausalLM",
+                "MuseGlimmerForCausalLM",
+                "MuseGlimmerForConditionalGeneration",
+            }
+        )
     return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
 
 

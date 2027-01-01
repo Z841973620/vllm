@@ -3230,10 +3230,13 @@ steps:
   - tests/compile/correctness_e2e/test_attn_quant.py
   - vllm/model_executor/kernels/linear/
   - vllm/model_executor/models/llama.py
+  - vllm/model_executor/models/muse_glimmer.py
+  - vllm/models/muse_glimmer/
   commands:
   - amd-smi
   - pytest -v -s tests/compile/passes/test_fusion_attn.py tests/compile/passes/test_silu_mul_quant_fusion.py tests/compile/passes/test_silu_mul_quant_manual_fusion.py
   - pytest -v -s tests/compile/correctness_e2e/test_attn_quant.py
+  - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/compile/passes/test_muse_glimmer_sandwich_norm_fusion.py
 
 - label: ":amd: (MI355 DPX) Fusion E2E FP8 Config Sweep"
   timeout_in_minutes: 45
@@ -4539,6 +4542,8 @@ steps:
   - csrc/
   - vllm/
   - tests/kernels/
+  - tests/models/muse_glimmer/test_amd_nvfp4.py
+  - tests/models/muse_glimmer/test_decoder_kernels.py
   - vllm/platforms/rocm.py
   commands:
   - pytest -v -s
@@ -4567,6 +4572,8 @@ steps:
       kernels/test_onednn.py
       kernels/test_relu2_fp8_quant.py
       kernels/test_rocm_fp32_router_gemm.py
+      models/muse_glimmer/test_amd_nvfp4.py
+      models/muse_glimmer/test_decoder_kernels.py
       --deselect=tests/kernels/test_bf16_skinny_gemm.py::test_every_dsv3_routed_shape_is_instantiated
 
 - label: ":amd: (MI355 DPX) Attention DiffKV Kernels"
@@ -4922,8 +4929,10 @@ steps:
   - tests/models/test_hyv4_rocm.py
   - tests/models/test_vision.py
   - tests/models/test_deepseek_v4_vl_rocm.py
+  - tests/models/muse_glimmer/test_decoder.py
   commands:
   - pytest -v -s models/test_terratorch.py models/transformers/test_backend.py models/test_registry.py models/test_deepseek_v4_vl_rocm.py
+  - pytest -v -s models/muse_glimmer/test_decoder.py
   - VLLM_ROCM_USE_AITER=1 pytest -v -s models/test_hyv4_rocm.py -m 'not distributed'
   - pytest -v -s models/test_vision.py::test_simple_mrope_vision_model_spatial_merge
 

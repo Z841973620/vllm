@@ -11,7 +11,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm.model_executor.models.muse_glimmer import (
+from vllm.models.muse_glimmer.common.model import (
     MuseGlimmerForCausalLM,
     MuseGlimmerMultiModalDataParser,
     MuseGlimmerMultiModalProcessor,

@@ -241,8 +241,12 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/kernels/
+  - tests/models/muse_glimmer/test_decoder.py
+  - tests/models/muse_glimmer/test_decoder_kernels.py
   commands:
     - pytest -v -s kernels/
+        models/muse_glimmer/test_decoder.py
+        models/muse_glimmer/test_decoder_kernels.py
         --ignore=kernels/attention
         --ignore=kernels/core
         --ignore=kernels/fla
@@ -276,6 +280,8 @@ steps:
       - csrc/
       - vllm/
       - tests/kernels/
+      - tests/models/muse_glimmer/test_amd_nvfp4.py
+      - tests/models/muse_glimmer/test_decoder_kernels.py
       - vllm/platforms/rocm.py
       # Keep the ROCm exclusions from #50519: incompatible FlyDSL TurboQuant
       # and a CUDA source check whose files are absent from the AMD test image.
@@ -307,6 +313,8 @@ steps:
           kernels/test_onednn.py
           kernels/test_relu2_fp8_quant.py
           kernels/test_rocm_fp32_router_gemm.py
+          models/muse_glimmer/test_amd_nvfp4.py
+          models/muse_glimmer/test_decoder_kernels.py
           --deselect=tests/kernels/test_bf16_skinny_gemm.py::test_every_dsv3_routed_shape_is_instantiated
 
 - label: ":nvidia: (L4) Attention Kernels Shard %N"
