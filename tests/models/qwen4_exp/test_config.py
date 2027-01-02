@@ -18,7 +18,14 @@ from vllm.model_executor.models.config import (
     Qwen3_5ForConditionalGenerationConfig,
     Qwen4ExpForConditionalGenerationConfig,
 )
+from vllm.models.qwen4_exp.amd.model_state import (
+    Qwen4ExpModelState as AmdQwen4ExpModelState,
+)
+from vllm.models.qwen4_exp.amd.ple_layer import (
+    Qwen4ExpNGramEmbedding as AmdQwen4ExpNGramEmbedding,
+)
 from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
+from vllm.models.qwen4_exp.nvidia.ngram_embedding import Qwen4ExpNGramEmbedding
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from ...utils import spawn_new_process_for_each_test
@@ -242,8 +249,9 @@ def test_qwen4_exp_rejects_pipeline_parallel_only_with_ple(
             model_config_cls.verify_and_update_config(vllm_config)
 
 
-def test_qwen4_exp_model_state_prepares_ngram_context() -> None:
-    model_state = object.__new__(Qwen4ExpModelState)
+@pytest.mark.parametrize("state_cls", [Qwen4ExpModelState, AmdQwen4ExpModelState])
+def test_qwen4_exp_model_state_prepares_ngram_context(state_cls) -> None:
+    model_state = object.__new__(state_cls)
     model_state.uses_ngram_embedding = True
     model_state.ngram_context_len = 3
     model_state.ngram_eos_token_id = 99
@@ -300,10 +308,21 @@ def test_qwen4_exp_model_state_prepares_ngram_context() -> None:
     assert model_inputs["ngram_context"].data_ptr() == ngram_context.data_ptr()
 
 
-def test_qwen4_exp_model_state_stages_file_gather_rows(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("state_cls", "module_cls"),
+    [
+        (Qwen4ExpModelState, Qwen4ExpNGramEmbedding),
+        (AmdQwen4ExpModelState, AmdQwen4ExpNGramEmbedding),
+    ],
+)
+def test_qwen4_exp_model_state_stages_file_gather_rows(
+    monkeypatch, tmp_path, state_cls, module_cls
+) -> None:
     """Rows are staged from the same PLE inputs the forward receives."""
-    module, table = _make_file_gather_embedding(monkeypatch, tmp_path, bind=True)
-    model_state = object.__new__(Qwen4ExpModelState)
+    module, table = _make_file_gather_embedding(
+        monkeypatch, tmp_path, bind=True, module_cls=module_cls
+    )
+    model_state = object.__new__(state_cls)
     model_state.uses_ngram_embedding = True
     model_state.ngram_eos_token_id = 0
     model_state.ngram_context = torch.empty((4, 1), dtype=torch.int32)
@@ -333,8 +352,9 @@ def test_qwen4_exp_model_state_stages_file_gather_rows(monkeypatch, tmp_path) ->
     assert torch.equal(module.ngram_embedding._staging[:6], table[ids])
 
 
-def test_qwen4_exp_model_state_prepares_stable_dummy_ngram_inputs() -> None:
-    model_state = object.__new__(Qwen4ExpModelState)
+@pytest.mark.parametrize("state_cls", [Qwen4ExpModelState, AmdQwen4ExpModelState])
+def test_qwen4_exp_model_state_prepares_stable_dummy_ngram_inputs(state_cls) -> None:
+    model_state = object.__new__(state_cls)
     model_state.uses_ngram_embedding = True
     model_state.ngram_eos_token_id = 99
     model_state.ngram_context = torch.empty((8, 3), dtype=torch.int32)

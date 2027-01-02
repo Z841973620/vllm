@@ -89,9 +89,9 @@ class EngramConfig:
         if self.host_file_gather:
             from vllm.platforms import current_platform
 
-            if field != "ple_layer_ids" or not current_platform.is_cuda():
+            if field != "ple_layer_ids" or not current_platform.is_cuda_alike():
                 raise ValueError(
-                    "host_file_gather requires a Qwen4Exp or Qwen4 model on CUDA"
+                    "host_file_gather requires Qwen4Exp or Qwen4 on CUDA or ROCm"
                 )
 
     def resolve_dp_shared_memory(self, parallel_config: "ParallelConfig") -> None:

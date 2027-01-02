@@ -1,16 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen4Exp n-gram embeddings with device and pinned-host storage."""
-
-from collections.abc import Iterable
+"""Shared PLE table construction, hash and file staging, plus NVIDIA prefetch."""
 
 import mmap
 import os
-import threading
+import sys
 import weakref
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
+
 import torch
-import triton
 from torch import nn
 from transformers import Qwen4ExpTextConfig
 
@@ -23,6 +21,8 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter, sp_shard
+from vllm.triton_utils import triton
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 from ..common.ngram_embedding import (
     Qwen4ExpPLEDeviceEmbedding,
@@ -32,8 +32,6 @@ from ..common.ngram_embedding import (
     Qwen4ExpPLENvFp4EmbeddingMethod,
     Qwen4ExpPLEPinnedHostEmbedding,
     Qwen4ExpPLEUnquantizedEmbeddingMethod,
-)
-from ..common.ngram_embedding import (
     _lookup_nvfp4_ple_embedding_kernel,
 )
 from ..common.ops.ple import ple_ngram_ids
@@ -49,12 +47,16 @@ __all__ = [
     "Qwen4ExpPLEPinnedHostEmbedding",
     "Qwen4ExpPLEUnquantizedEmbeddingMethod",
     "Qwen4ExpNGramEmbedding",
+    "Qwen4ExpNGramEmbeddingBase",
+    "Qwen4ExpPLEFileGatherEmbedding",
+    "stage_checkpoint_rows",
 ]
-
 
 
 def _maps_entry(ptr: int) -> tuple[str, int]:
     """Return the path and file offset of ``ptr`` from ``/proc/self/maps``."""
+    if sys.platform != "linux":
+        raise NotImplementedError("PLE host_file_gather requires Linux /proc/self/maps")
     with open("/proc/self/maps") as maps:
         for line in maps:
             fields = line.split(maxsplit=5)
@@ -65,11 +67,9 @@ def _maps_entry(ptr: int) -> tuple[str, int]:
     return "", 0
 
 
-class _PleShardEntry:
-    """Per-shard byte views for one PLE parameter."""
-
-    def __init__(self) -> None:
-        self.views: dict[str, torch.Tensor] = {}
+def _close_shard_files(fds: dict[str, int]) -> None:
+    for fd in fds.values():
+        os.close(fd)
 
 
 class Qwen4ExpPLEFileGatherEmbedding(Qwen4ExpPLEEmbedding):
@@ -105,23 +105,23 @@ class Qwen4ExpPLEFileGatherEmbedding(Qwen4ExpPLEEmbedding):
             data_parallel_rank=data_parallel_rank,
         )
         self.reduce_results = reduce_results
-        self._dummy = (
-            get_current_vllm_config().load_config.load_format == "dummy"
-        )
+        self._dummy = get_current_vllm_config().load_config.load_format == "dummy"
         shape = (max_total_tokens, num_ngram_heads, embedding_dim)
         device = self.weight.device
-        self._nvfp4 = isinstance(self.embedding_method,
-                                 Qwen4ExpPLENvFp4EmbeddingMethod)
+        self._nvfp4 = isinstance(self.embedding_method, Qwen4ExpPLENvFp4EmbeddingMethod)
+        self._param_names: tuple[str, ...]
         if self._nvfp4:
             self._decode_dtype = self.params_dtype
             self._param_names = ("weight", "weight_scale")
             self._param_shapes = {
                 "weight": (
-                    max_total_tokens, num_ngram_heads,
+                    max_total_tokens,
+                    num_ngram_heads,
                     embedding_dim // 2,
                 ),
                 "weight_scale": (
-                    max_total_tokens, num_ngram_heads,
+                    max_total_tokens,
+                    num_ngram_heads,
                     embedding_dim // 16,
                 ),
             }
@@ -133,36 +133,32 @@ class Qwen4ExpPLEFileGatherEmbedding(Qwen4ExpPLEEmbedding):
             self._decode_dtype = self.weight.dtype
             self._param_names = ("weight",)
             self._param_shapes = {
-                "weight": (max_total_tokens, num_ngram_heads,
-                           embedding_dim),
+                "weight": (max_total_tokens, num_ngram_heads, embedding_dim),
             }
             self._param_dtypes = {"weight": self.weight.dtype}
-        self._staging = torch.zeros(shape, dtype=self._decode_dtype,
-                                    device=device)
+        self._staging = torch.zeros(shape, dtype=self._decode_dtype, device=device)
         self._row_ids: torch.Tensor | None = None
+        pin_memory = device.type != "cpu"
         self._host_ids = torch.empty(
-            shape[:2], dtype=torch.int64, device="cpu", pin_memory=True
+            shape[:2], dtype=torch.int64, device="cpu", pin_memory=pin_memory
         )
         # Step N+1 writes these rows only after its stream sync, so after
         # step N's H2D copy. One host buffer per parameter, shaped to the
         # parameter's real row width.
-        # Double-height pinned buffers: the top half is the gather window,
-        # the bottom half is the preadv scratch (source/dest of the
-        # index_select must not alias).
         self._host_rows = {
-            name: torch.empty(self._param_shapes[name],
-                              dtype=self._param_dtypes[name],
-                              device="cpu", pin_memory=True)
+            name: torch.empty(
+                self._param_shapes[name],
+                dtype=self._param_dtypes[name],
+                device="cpu",
+                pin_memory=pin_memory,
+            )
             for name in self._param_names
-        }
-        self._rows = {
-            name: tensor.flatten(0, 1).view(torch.uint8)
-            for name, tensor in self._host_rows.items()
         }
         self._shards: dict[int, dict[str, torch.Tensor]] | None = {}
         self._shard_size = 0
         self._bound = False
         self._fds: dict[str, int] = {}
+        weakref.finalize(self, _close_shard_files, self._fds)
         self._fds_t: dict[str, torch.Tensor] = {}
         self._bases: dict[str, torch.Tensor] = {}
 
@@ -189,9 +185,7 @@ class Qwen4ExpPLEFileGatherEmbedding(Qwen4ExpPLEEmbedding):
         """Keep a checkpoint shard as a zero-copy byte view of its storage."""
         if self._bound or self._shards is None:
             self._shards = None
-            raise RuntimeError(
-                "PLE host file gather does not support weight reload"
-            )
+            raise RuntimeError("PLE host file gather does not support weight reload")
         param = getattr(self, param_name)
         if loaded_weight.dtype != param.dtype:
             raise ValueError(
@@ -199,6 +193,8 @@ class Qwen4ExpPLEFileGatherEmbedding(Qwen4ExpPLEEmbedding):
                 f"parameter {param_name} dtype {param.dtype}; host file "
                 f"gather serves rows as stored"
             )
+        if self._shards and shard_size != self._shard_size:
+            raise ValueError("Inconsistent PLE embedding shard sizes")
         entry = self._shards.setdefault(shard_index, {})
         if param_name in entry:
             raise ValueError(f"Duplicate PLE embedding shard {shard_index}")
@@ -208,22 +204,26 @@ class Qwen4ExpPLEFileGatherEmbedding(Qwen4ExpPLEEmbedding):
     def bind_file_shards(self) -> None:
         """Record each shard's file/offset and release the loader views."""
         if self._shards is None:
-            raise RuntimeError(
-                "PLE host file gather does not support weight reload"
-            )
+            raise RuntimeError("PLE host file gather does not support weight reload")
         if not self._dummy and not self._bound:
+            for index, shard in self._shards.items():
+                for pname in self._param_names:
+                    if pname not in shard:
+                        raise ValueError(f"PLE embedding shard {index} missing {pname}")
             for pname in self._param_names:
-                rows = sum(shard[pname].shape[0]
-                           for shard in self._shards.values())
+                rows = sum(shard[pname].shape[0] for shard in self._shards.values())
                 if rows != self.org_vocab_size:
                     raise ValueError(
                         f"PLE shards cover {rows} of {self.org_vocab_size} "
                         f"rows for {pname}"
                     )
-            self._fds_t = {p: torch.zeros(len(self._shards)).long()
-                           for p in self._param_names}
-            self._bases = {p: torch.zeros(len(self._shards)).long()
-                           for p in self._param_names}
+            # Bind may run inside a default-device context during loading.
+            # Descriptors and offsets are always indexed on the host.
+            self._fds_t = {
+                p: torch.empty(len(self._shards), dtype=torch.long, device="cpu")
+                for p in self._param_names
+            }
+            self._bases = {p: torch.empty_like(t) for p, t in self._fds_t.items()}
             for index, shard in self._shards.items():
                 for pname in self._param_names:
                     path, offset = _maps_entry(shard[pname].data_ptr())
@@ -242,24 +242,18 @@ class Qwen4ExpPLEFileGatherEmbedding(Qwen4ExpPLEEmbedding):
     def _gather_rows(self, num_tokens: int, pname: str) -> None:
         """Read one parameter's rows for ``_host_ids[:num_tokens]``."""
         ids = self._host_ids[:num_tokens].flatten()
-        # _host_rows[pname] is 3-D (tokens, heads, width); flatten to the
-        # gather grid (tokens*heads, width). _rows[pname] is already the
-        # 2-D byte view of the WHOLE buffer — slicing it by num_tokens
-        # would be wrong when heads > 1, and re-flattening it here yields
-        # a 1-D tensor (IndexError on shape[1]).
-        out = self._host_rows[pname][:num_tokens].flatten(0, 1).view(
-            torch.uint8
-        )
+        # Slice the token dimension before flattening all heads into rows.
+        out = self._host_rows[pname][:num_tokens].flatten(0, 1).view(torch.uint8)
         if not self._fds:
             out.zero_()
             return
+        if sys.platform != "linux":
+            raise NotImplementedError("PLE host_file_gather requires Linux preadv")
         unique_ids, inverse = ids.unique(return_inverse=True)
         if unique_ids.numel() and not (
             0 <= unique_ids[0] <= unique_ids[-1] < self.org_vocab_size
         ):
-            raise IndexError(
-                f"PLE id out of range for {self.org_vocab_size} rows"
-            )
+            raise IndexError(f"PLE id out of range for {self.org_vocab_size} rows")
         shard = unique_ids // self._shard_size
         local = unique_ids - shard * self._shard_size
         page = mmap.PAGESIZE
@@ -268,8 +262,7 @@ class Qwen4ExpPLEFileGatherEmbedding(Qwen4ExpPLEEmbedding):
         first, last = start // page, (start + row_bytes - 1) // page
         run = torch.ones_like(first, dtype=torch.bool)
         run[1:] = (first[1:] > last[:-1] + 1) | (shard[1:] != shard[:-1])
-        fds, lows = (self._fds_t[pname][shard[run]].tolist(),
-                     first[run].tolist())
+        fds, lows = (self._fds_t[pname][shard[run]].tolist(), first[run].tolist())
         # Queue every page read before the serial reads.
         for fd, lo, hi in zip(fds, lows, last[run.roll(-1)].tolist()):
             os.posix_fadvise(
@@ -281,12 +274,11 @@ class Qwen4ExpPLEFileGatherEmbedding(Qwen4ExpPLEEmbedding):
         # never alias, so index_select is legal; the GPU-side copy happens
         # from the pinned staging buffer only.
         scratch = torch.empty(
-            (unique_ids.numel(), row_bytes), dtype=torch.uint8
+            (unique_ids.numel(), row_bytes), dtype=torch.uint8, device="cpu"
         )
         scratch_rows = scratch.numpy()
         for row, fd, offset in zip(
-            scratch_rows, self._fds_t[pname][shard].tolist(),
-            start.tolist()
+            scratch_rows, self._fds_t[pname][shard].tolist(), start.tolist()
         ):
             if os.preadv(fd, [row], offset) != row_bytes:
                 raise ValueError(
@@ -299,9 +291,7 @@ class Qwen4ExpPLEFileGatherEmbedding(Qwen4ExpPLEEmbedding):
     def stage_rows(self, num_tokens: int) -> None:
         """Read the rows for ``_host_ids[:num_tokens]`` and stage them."""
         if self._shards is None or not self._bound:
-            raise RuntimeError(
-                "PLE host file gather is unbound or was reloaded"
-            )
+            raise RuntimeError("PLE host file gather is unbound or was reloaded")
         ids = self._host_ids[:num_tokens].flatten()
         if self._nvfp4:
             # Host gathers packed bytes + scales; the GPU decodes. The
@@ -326,7 +316,8 @@ class Qwen4ExpPLEFileGatherEmbedding(Qwen4ExpPLEEmbedding):
             if numel:
                 if self._row_ids is None or self._row_ids.numel() < numel:
                     self._row_ids = torch.arange(
-                        numel, device=self._staging.device,
+                        numel,
+                        device=self._staging.device,
                         dtype=torch.int64,
                     )
                 row_ids = self._row_ids[:numel]
@@ -355,11 +346,7 @@ class Qwen4ExpPLEFileGatherEmbedding(Qwen4ExpPLEEmbedding):
         """Return the rows staged for this step."""
         return self._staging[: hidden_states.shape[0]].flatten(-2)
 
-    def start_prefetch(
-        self,
-        hidden_states: torch.Tensor,
-        ngram_ids: torch.Tensor,
-    ) -> None:
+    def start_prefetch(self, ngram_ids: torch.Tensor) -> None:
         """Rows are staged in ``prepare_inputs``, so prefetch is a no-op."""
         return None
 
@@ -369,7 +356,10 @@ class Qwen4ExpPLEFileGatherEmbedding(Qwen4ExpPLEEmbedding):
         return self._staging[:total_tokens].flatten(-2)
 
 
-class Qwen4ExpNGramEmbedding(nn.Module):
+class Qwen4ExpNGramEmbeddingBase(nn.Module):
+    """PLE layout, hash and checkpoint loader shared by AMD and NVIDIA."""
+
+    _async_prefetch = False
     _MASK64 = (1 << 64) - 1
     _SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
     _SPLITMIX_M1 = 0xBF58476D1CE4E5B9
@@ -546,9 +536,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             if engram_config is not None and engram_config.cpu_offload
             else Qwen4ExpPLEDeviceEmbedding
         )
-        # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.
+        # Each file-gather rank already has full rows. Only shard the tokens.
         self.use_reduce_scatter = (
             self.use_sequence_parallel
+            and embedding_cls is not Qwen4ExpPLEFileGatherEmbedding
             and get_etp_group().world_size == get_tp_group().world_size
         )
         self.ngram_embedding = embedding_cls(
@@ -563,7 +554,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             data_parallel_rank=data_parallel_rank,
             reduce_results=not self.use_reduce_scatter,
         )
-        if self.ngram_embedding.supports_prefetch:
+        if self._async_prefetch and self.ngram_embedding.supports_prefetch:
             # The side-stream lookup outlives eager-break args, whose
             # graph-pool storage later segments may reuse.
             self._prefetch_ids = torch.empty(
@@ -689,59 +680,6 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             id_blocks.append(ids[request_indices, adjusted_columns])
         return torch.cat(id_blocks, dim=-1)
 
-    def _sp_shard_embeddings(self, embeddings: torch.Tensor) -> torch.Tensor:
-        """Shard embedding token rows, optionally reducing vocabulary contributions."""
-        # Each embedding element has one vocabulary owner, including FP8 bytes.
-        output_dtype = embeddings.dtype
-        if is_fp8(embeddings):
-            embeddings = embeddings.view(torch.int8)
-        if self.use_reduce_scatter:
-            embeddings = sp_reduce_scatter(embeddings)
-        else:
-            embeddings = sp_shard(embeddings)
-        return embeddings.view(output_dtype)
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        input_ids: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        ngram_context: torch.Tensor,
-    ) -> torch.Tensor:
-        """Return full embeddings or a token shard after combining vocabulary owners."""
-        embedding = self.ngram_embedding
-        if embedding.supports_prefetch or isinstance(
-            embedding, Qwen4ExpPLEFileGatherEmbedding
-        ):
-            # Prefetch contains full tokens even when hidden states are sharded.
-            embeddings = embedding.finalize_prefetch(total_tokens=input_ids.shape[0])
-        else:
-            ngram_ids = self.compute_ngram_ids(
-                input_ids, query_start_loc, ngram_context
-            )
-            embeddings = embedding(ngram_ids).flatten(-2)
-        if not self.use_sequence_parallel:
-            return embeddings
-        return self._sp_shard_embeddings(embeddings)
-
-    def start_prefetch(
-        self,
-        input_ids: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        ngram_context: torch.Tensor,
-    ) -> None:
-        """Start the pinned lookup while the preceding decoder layer runs."""
-        embedding = self.ngram_embedding
-        if not embedding.supports_prefetch:
-            return
-        ngram_ids = self.compute_ngram_ids(
-            input_ids,
-            query_start_loc,
-            ngram_context,
-            output=self._prefetch_ids[: input_ids.numel()],
-        )
-        embedding.start_prefetch(ngram_ids)
-
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load hash buffers and checkpoint-split embedding rows."""
         persistent_buffers = {
@@ -809,7 +747,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                     )
                 if isinstance(embedding, Qwen4ExpPLEFileGatherEmbedding):
                     embedding.accept_checkpoint_shard(
-                        shard_index, loaded_weight, shard_size,
+                        shard_index,
+                        loaded_weight,
+                        shard_size,
                         param_name=suffix,
                     )
                     loaded.add(f"ngram_embedding.{suffix}")
@@ -829,14 +769,85 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                     f"NVFP4 PLE tables must be stored as {shard_prefix}<i>.weight "
                     f"and {shard_prefix}<i>.weight_scale shards, got unsharded {name}"
                 )
+            # Quark exports may store BF16/FP8 tables as a single tensor.
+            if name == "ngram_embedding.weight" and isinstance(
+                embedding, Qwen4ExpPLEFileGatherEmbedding
+            ):
+                shape = (embedding.org_vocab_size, embedding.embedding_dim)
+                if tuple(loaded_weight.shape) != shape:
+                    raise ValueError(
+                        "Shape mismatch for the unsharded PLE embedding: expected "
+                        f"{shape}, got {tuple(loaded_weight.shape)}"
+                    )
+                embedding.accept_checkpoint_shard(0, loaded_weight, shape[0])
+                loaded.add(name)
+                continue
             regular_weights.append((name, loaded_weight))
 
         if regular_weights:
             loaded.update(AutoWeightsLoader(self).load_weights(regular_weights))
         return loaded
 
+
+class Qwen4ExpNGramEmbedding(Qwen4ExpNGramEmbeddingBase):
+    _async_prefetch = True
+
+    def _sp_shard_embeddings(self, embeddings: torch.Tensor) -> torch.Tensor:
+        """Shard embedding token rows, optionally reducing vocabulary contributions."""
+        # Each embedding element has one vocabulary owner, including FP8 bytes.
+        output_dtype = embeddings.dtype
+        if is_fp8(embeddings):
+            embeddings = embeddings.view(torch.int8)
+        if self.use_reduce_scatter:
+            embeddings = sp_reduce_scatter(embeddings)
+        else:
+            embeddings = sp_shard(embeddings)
+        return embeddings.view(output_dtype)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        ngram_context: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return full embeddings or a token shard after combining vocabulary owners."""
+        embedding = self.ngram_embedding
+        if embedding.supports_prefetch or isinstance(
+            embedding, Qwen4ExpPLEFileGatherEmbedding
+        ):
+            # Prefetch contains full tokens even when hidden states are sharded.
+            embeddings = embedding.finalize_prefetch(total_tokens=input_ids.shape[0])
+        else:
+            ngram_ids = self.compute_ngram_ids(
+                input_ids, query_start_loc, ngram_context
+            )
+            embeddings = embedding(ngram_ids).flatten(-2)
+        if not self.use_sequence_parallel:
+            return embeddings
+        return self._sp_shard_embeddings(embeddings)
+
+    def start_prefetch(
+        self,
+        input_ids: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        ngram_context: torch.Tensor,
+    ) -> None:
+        """Start the pinned lookup while the preceding decoder layer runs."""
+        embedding = self.ngram_embedding
+        if not embedding.supports_prefetch:
+            return
+        ngram_ids = self.compute_ngram_ids(
+            input_ids,
+            query_start_loc,
+            ngram_context,
+            output=self._prefetch_ids[: input_ids.numel()],
+        )
+        embedding.start_prefetch(ngram_ids)
+
+
 def stage_checkpoint_rows(
-    modules: list[Qwen4ExpNGramEmbedding],
+    modules: Sequence[Qwen4ExpNGramEmbeddingBase],
     input_ids: torch.Tensor,
     query_start_loc: torch.Tensor,
     ngram_context: torch.Tensor,
@@ -845,10 +856,9 @@ def stage_checkpoint_rows(
     num_tokens = input_ids.shape[0]
     for module in modules:
         ids = module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
-        module.ngram_embedding._host_ids[:num_tokens].copy_(
-            ids, non_blocking=True
-        )
+        module.ngram_embedding._host_ids[:num_tokens].copy_(ids, non_blocking=True)
     if input_ids.device.type != "cpu":
-        torch.accelerator.current_stream().synchronize()
+        with gpu_sync_allowed():
+            torch.accelerator.current_stream().synchronize()
     for module in modules:
         module.ngram_embedding.stage_rows(num_tokens)

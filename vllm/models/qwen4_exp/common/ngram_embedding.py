@@ -8,6 +8,7 @@ Unified Virtual Addressing on any CUDA-alike platform.
 """
 
 import mmap
+import sys
 import threading
 import weakref
 from abc import ABC, abstractmethod
@@ -384,6 +385,7 @@ class Qwen4ExpPLEFp8EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         sentinel = torch.finfo(torch.float32).min
         if torch.any(layer.weight_scale == sentinel):
             raise ValueError("FP8 PLE checkpoint is missing its global scale")
+        super().process_weights_after_loading(layer)
 
     def dequantize(
         self,
@@ -468,11 +470,7 @@ class Qwen4ExpPLENvFp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         if torch.any(layer.weight_scale_2 == sentinel):
             raise ValueError("NVFP4 PLE checkpoint is missing its global scale")
 
-        # Bind host-file-gather tables once every checkpoint shard is
-        # loaded (this method overrides the base-class hook).
-        bind = getattr(layer, "bind_file_shards", None)
-        if bind is not None:
-            bind()
+        super().process_weights_after_loading(layer)
         # The lookup kernels dereference weight_scale_2 directly; make sure
         # it lives on the device each table is looked up from.
         layer.weight_scale_2.data = layer.weight_scale_2.data.to(
@@ -665,7 +663,10 @@ def _registered_host_table(
     the UVA view, are gone.
     """
     num_bytes = num_embeddings * embedding_dim * dtype.itemsize
-    if num_bytes == 0 or not current_platform.is_cuda():
+    if sys.platform != "linux":
+        # Anonymous private mappings with MADV_DONTFORK are Linux-specific.
+        return None
+    if num_bytes == 0 or not current_platform.is_cuda_alike():
         return None
     try:
         cudart = CudaRTLibrary()

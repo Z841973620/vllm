@@ -102,11 +102,12 @@ vLLM fails fast when it is unavailable.
 `host_file_gather` serves Qwen4Exp and Qwen4 PLE rows by reading them from the
 safetensors shard files instead of allocating the table. Set
 `--engram-config '{"host_file_gather": true}'`. It applies to these PLE models
-and takes precedence over `cpu_offload`.
+on CUDA and ROCm and takes precedence over `cpu_offload`.
 
-Rows stay in the checkpoint dtype: an FP8 table stays FP8 and is dequantized
-on the GPU, and an unquantized table must match `--dtype`. CPU offload
-converts on load; this mode rejects the mismatch at load.
+Rows stay in the checkpoint dtype. FP8 and NVFP4 tables are dequantized on the
+GPU. NVFP4 requires matching packed weight and block-scale shards plus a global
+scale. BF16 and FP8 tables can also be stored as a single tensor. Unquantized
+tables must match `--dtype`.
 
 Each step reads its rows from the files with `preadv` and stages them on the
 device, so the table is never mapped into the worker after load and never
@@ -124,8 +125,7 @@ pressure is read again on the next miss. By default no prewarm is needed; for
 a fast first request, read the PLE files once after the server has started
 and allocated its KV cache.
 
-Reload is unsupported and fails closed. Non-CUDA platforms and elastic EP reject
-the key.
+Reload and elastic EP are unsupported.
 Load paths that do not hand over file-backed safetensors tensors fail at bind
 (`eager`, `.bin`, runai, `fastsafetensors`, `instanttensor`). The multithread
 loader is file-backed and is admitted. `--load-format dummy` serves zeros.

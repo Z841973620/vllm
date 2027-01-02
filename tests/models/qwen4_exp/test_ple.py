@@ -3,11 +3,13 @@
 
 import mmap
 import os
+import sys
 from dataclasses import dataclass
 from functools import partial
 from itertools import accumulate
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import SkipTest
 
 import pytest
 import torch
@@ -202,8 +204,10 @@ def _mock_etp_group(
     )
 
 
-def _make_ngram_embedding_for_load_test() -> Qwen4ExpNGramEmbedding:
-    module = Qwen4ExpNGramEmbedding.__new__(Qwen4ExpNGramEmbedding)
+def _make_ngram_embedding_for_load_test(
+    cls: type[nn.Module] = Qwen4ExpNGramEmbedding,
+) -> nn.Module:
+    module = object.__new__(cls)
     nn.Module.__init__(module)
     module.split_ngram_parts = 2
     module.register_buffer("layer_multipliers", torch.zeros(1, dtype=torch.long))
@@ -339,7 +343,20 @@ def test_ngram_embedding_loads_fp8_shards_and_global_scale() -> None:
     )
 
 
-def _make_nvfp4_ngram_embedding(monkeypatch, *, rank=0, device="cpu", pinned=False):
+_NGRAM_EMBEDDING_CLASSES = [
+    pytest.param(Qwen4ExpNGramEmbedding, id="nvidia"),
+    pytest.param(amd_ple_layer.Qwen4ExpNGramEmbedding, id="amd"),
+]
+
+
+def _make_nvfp4_ngram_embedding(
+    monkeypatch,
+    *,
+    rank=0,
+    device="cpu",
+    pinned=False,
+    module_cls=Qwen4ExpNGramEmbedding,
+):
     _mock_etp_group(monkeypatch, world_size=2, rank=rank)
     monkeypatch.setattr(
         parameter_module, "get_tensor_model_parallel_rank", lambda: rank
@@ -359,7 +376,7 @@ def _make_nvfp4_ngram_embedding(monkeypatch, *, rank=0, device="cpu", pinned=Fal
             num_ngram_heads=2,
             max_total_tokens=4,
         )
-    module = _make_ngram_embedding_for_load_test()
+    module = _make_ngram_embedding_for_load_test(module_cls)
     module.ngram_embedding = embedding
     module.split_ngram_parts = 3
     codes = torch.arange(8 * 80).reshape(8, 80).to(torch.uint8)
@@ -382,9 +399,14 @@ def _reference_nvfp4_ple(codes, scales):
     return (decoded * scales.float().repeat_interleave(16, -1) * 0.37).bfloat16()
 
 
+@pytest.mark.parametrize("module_cls", _NGRAM_EMBEDDING_CLASSES)
 @pytest.mark.parametrize("rank", [0, 1])
-def test_nvfp4_ple_loads_streamed_shards_across_etp_boundaries(monkeypatch, rank):
-    module, tensors, codes, scales = _make_nvfp4_ngram_embedding(monkeypatch, rank=rank)
+def test_nvfp4_ple_loads_streamed_shards_across_etp_boundaries(
+    monkeypatch, rank, module_cls
+):
+    module, tensors, codes, scales = _make_nvfp4_ngram_embedding(
+        monkeypatch, rank=rank, module_cls=module_cls
+    )
     loaded = set()
     for start in range(0, len(tensors), 3):
         loaded.update(module.load_weights(iter(tensors[start : start + 3])))
@@ -442,12 +464,13 @@ def test_nvfp4_ple_resolves_from_mixed_precision_quantized_layers():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize("module_cls", _NGRAM_EMBEDDING_CLASSES)
 @pytest.mark.parametrize("pinned", [False, True])
-def test_nvfp4_ple_cuda_lookup_and_graph_replay(monkeypatch, pinned):
+def test_nvfp4_ple_cuda_lookup_and_graph_replay(monkeypatch, pinned, module_cls):
     # Rank 1 exercises both the vocab offset and out-of-shard masking.
     rank = 1
     module, tensors, codes, scales = _make_nvfp4_ngram_embedding(
-        monkeypatch, rank=rank, device="cuda", pinned=pinned
+        monkeypatch, rank=rank, device="cuda", pinned=pinned, module_cls=module_cls
     )
     module.load_weights(iter(tensors))
     layer = module.ngram_embedding
@@ -961,8 +984,8 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
     assert copied == 4
     assert embedding.weight.device.type == "cpu"
     assert embedding.weight.is_pinned()
-    if current_platform.is_cuda():
-        # Pinned at its exact size, not through torch's power-of-two allocator.
+    if sys.platform == "linux":
+        # Both CUDA and ROCm register the exact mapping outside torch's allocator.
         assert pinned_after == pinned_before
     assert output.dtype == storage_dtype
     expected = loaded_weight[input_ids.cpu()].to(device="cuda:0")
@@ -1087,7 +1110,8 @@ def _make_file_gather_embedding(
     fp8: bool = False,
     load_format: str = "auto",
     bind: bool = False,
-) -> tuple[Qwen4ExpNGramEmbedding, torch.Tensor]:
+    module_cls=Qwen4ExpNGramEmbedding,
+) -> tuple[nn.Module, torch.Tensor]:
     """Build a two-head, 12-token host-file-gather embedding and its saved table.
 
     The 21-row table is saved to ``tmp_path / "model.safetensors"`` as four
@@ -1099,9 +1123,10 @@ def _make_file_gather_embedding(
         if fp8
         else Qwen4ExpPLEUnquantizedEmbeddingMethod()
     )
-    module = Qwen4ExpNGramEmbedding.__new__(Qwen4ExpNGramEmbedding)
+    module = object.__new__(module_cls)
     nn.Module.__init__(module)
     module.split_ngram_parts = 4
+    module.use_sequence_parallel = False
     module.eos_token_id = 0
     module.ngram_size = 2
     module.heads_per_ngram = 2
@@ -1133,8 +1158,10 @@ def _make_file_gather_embedding(
     return module, table
 
 
-def _load_file_shards(module: Qwen4ExpNGramEmbedding, path: Path) -> set[str]:
+def _load_file_shards(module: nn.Module, path: Path) -> set[str]:
     """Load ``path`` through ``load_weights`` as the lazy safetensors iterator does."""
+    if sys.platform != "linux":
+        raise SkipTest("Host file gather requires Linux mmap and preadv")
     with safe_open(path, framework="pt") as checkpoint:
         return module.load_weights(
             (name, checkpoint.get_tensor(name))
@@ -1216,7 +1243,7 @@ def test_ngram_embedding_default_cpu_offload_selects_pinned_backend(
     [
         pytest.param(
             lambda path: [("ngram_embedding.shard_0.weight", torch.zeros(6, 2))],
-            "dtype torch.float32 must match the embedding dtype torch.bfloat16",
+            "dtype torch.float32 must match the parameter weight dtype torch.bfloat16",
             id="wrong_dtype",
         ),
         pytest.param(
@@ -1249,6 +1276,8 @@ def test_file_gather_rejects_shards_that_cannot_serve_every_row_from_a_file(
     monkeypatch, tmp_path, read_shards, error
 ) -> None:
     """A real load must fail instead of serving zeros or a copied table."""
+    if sys.platform != "linux":
+        raise SkipTest("Backing-store validation requires Linux /proc/self/maps")
     module, _ = _make_file_gather_embedding(monkeypatch, tmp_path)
 
     with pytest.raises(ValueError, match=error):
@@ -1358,6 +1387,8 @@ def test_file_gather_reads_ahead_the_coalesced_pages_of_staged_rows(
     Rows 0-7 are in page 1, row 8 straddles pages 1 and 2, and the rows of shard 1
     arrive unsorted.
     """
+    if sys.platform != "linux":
+        raise SkipTest("Host file gather read-ahead requires Linux posix_fadvise")
     module, table = _make_file_gather_embedding(monkeypatch, tmp_path)
     embedding, page = module.ngram_embedding, mmap.PAGESIZE
     start = 2 * page - 34
@@ -1391,7 +1422,7 @@ def test_file_gather_dummy_load_stages_zeros(monkeypatch, tmp_path) -> None:
     module, _ = _make_file_gather_embedding(monkeypatch, tmp_path, load_format="dummy")
     embedding = module.ngram_embedding
     embedding.quant_method.process_weights_after_loading(embedding)
-    embedding._host_rows.view(torch.uint8).fill_(0xFF)
+    embedding._host_rows["weight"].view(torch.uint8).fill_(0xFF)
     embedding._staging.view(torch.uint8).fill_(0xFF)
 
     embedding.stage_rows(4)
@@ -1401,22 +1432,183 @@ def test_file_gather_dummy_load_stages_zeros(monkeypatch, tmp_path) -> None:
     assert torch.all(staged[4:] == 0xFF)
 
 
+@pytest.mark.parametrize("module_cls", _NGRAM_EMBEDDING_CLASSES)
 def test_file_gather_forward_reads_staging_without_host_work(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, module_cls
 ) -> None:
-    """The forward must be a fixed-address read so FULL CUDA graphs replay it."""
-    module, _ = _make_file_gather_embedding(monkeypatch, tmp_path)
+    """The forward must be a fixed-address read for graph replay."""
+    module, _ = _make_file_gather_embedding(
+        monkeypatch, tmp_path, module_cls=module_cls
+    )
     staging = module.ngram_embedding._staging
     staging.view(torch.uint8).fill_(0xFF)
     step = (torch.arange(6), torch.tensor([0, 6]), torch.tensor([[1]]))
-    hidden_states = torch.zeros(6, 8, dtype=torch.bfloat16)
+    if module_cls is Qwen4ExpNGramEmbedding:
+        assert module.start_prefetch(*step) is None
+        output = module(torch.zeros(6, 8, dtype=torch.bfloat16), *step)
+    else:
+        output = module(*step)
 
-    assert module.start_prefetch(hidden_states, *step) is None
-    output = module(hidden_states, *step)
-
+    assert (
+        module.ngram_embedding.start_prefetch(torch.zeros(6, 2, dtype=torch.long))
+        is None
+    )
     assert torch.all(staging.view(torch.uint8) == 0xFF)
     assert output.data_ptr() == staging.data_ptr()
     assert output.shape == (6, 4)
+
+
+def _make_amd_disk_table(monkeypatch, dtype, device="cpu"):
+    _patch_ple_construction(
+        monkeypatch,
+        engram_config=SimpleNamespace(cpu_offload=True, host_file_gather=True),
+    )
+    config = SimpleNamespace(
+        ngram_size=2,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=2,
+        make_ngram_vocab_size_divisible_by=8,
+        split_ngram_parts=3,
+        ple_embedding_dtype=dtype,
+        eos_token_id=0,
+        vocab_size=64,
+    )
+    with torch.device(device):
+        module = amd_ple_layer.Qwen4ExpNGramEmbedding(
+            config,
+            320,
+            0,
+            4,
+            "test.ple_embedding",
+            "test.ple",
+            params_dtype=torch.bfloat16,
+        )
+    assert isinstance(module.ngram_embedding, Qwen4ExpPLEFileGatherEmbedding)
+    assert module.ngram_embedding.weight.numel() == 0
+    return module
+
+
+@pytest.mark.parametrize("dtype", [None, "float8_e4m3fn"], ids=["bf16", "fp8"])
+@pytest.mark.parametrize("sharded", [False, True])
+def test_amd_file_gather_stages_unsharded_and_split_tables(
+    monkeypatch, tmp_path, dtype, sharded
+):
+    module = _make_amd_disk_table(monkeypatch, dtype)
+    embedding = module.ngram_embedding
+    table = (
+        torch.arange(8 * 160).reshape(8, 160).remainder(127).to(embedding.weight.dtype)
+    )
+    tensors = (
+        {f"ngram_embedding.shard_{i}.weight": t for i, t in enumerate(table.split(3))}
+        if sharded
+        else {"ngram_embedding.weight": table}
+    )
+    if dtype is not None:
+        tensors["ngram_embedding.weight_scale"] = torch.tensor([0.25])
+    path = tmp_path / "model.safetensors"
+    save_file(tensors, path)
+    _load_file_shards(module, path)
+    embedding.quant_method.process_weights_after_loading(embedding)
+    assert embedding._bound and not embedding._shards
+    for ids in (torch.tensor([[7, 0], [3, 3], [6, 2]]), torch.tensor([[4, 7]])):
+        n = ids.shape[0]
+        embedding._host_ids[:n] = ids
+        embedding.stage_rows(n)
+        output = module(torch.arange(n), torch.tensor([0, n]), torch.tensor([[1]]))
+        expected = table.view(torch.uint8)[ids].flatten(-2)
+        assert torch.equal(output.view(torch.uint8), expected)
+        scale = 0.25 if dtype is not None else 1.0
+        torch.testing.assert_close(
+            embedding.dequantize(output, torch.bfloat16),
+            table.bfloat16()[ids].flatten(-2) * scale,
+            atol=0,
+            rtol=0,
+        )
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_amd_nvfp4_lookup_keeps_decoded_dtype(monkeypatch, pinned):
+    """Both AMD custom ops write decoded activations, never packed bytes."""
+    module, _, _, _ = _make_nvfp4_ngram_embedding(
+        monkeypatch, module_cls=amd_ple_layer.Qwen4ExpNGramEmbedding
+    )
+    module.layer_name = "test.ple"
+    module.ngram_heads = 2
+    module.embedding_dim = 320
+    module.ngram_embedding.supports_prefetch = pinned
+    monkeypatch.setattr(
+        torch.ops.vllm, "qwen4_exp_amd_ple_ngram_ids", lambda *args: None
+    )
+    op_name = "qwen4_exp_amd_ple_ngram_embedding" + ("_pinned" if pinned else "")
+    monkeypatch.setattr(
+        torch.ops.vllm, op_name, lambda ids, output, name: output.fill_(-0.5)
+    )
+    result = module(torch.arange(3), torch.tensor([0, 3]), torch.tensor([[1]]))
+    assert result.dtype == torch.bfloat16
+    assert torch.all(result == -0.5)
+
+
+def test_amd_file_gather_rejects_bad_shards(monkeypatch):
+    module = _make_amd_disk_table(monkeypatch, None)
+    with pytest.raises(ValueError, match="unsharded PLE embedding"):
+        module.load_weights([("ngram_embedding.weight", torch.zeros(7, 160))])
+    module = _make_amd_disk_table(monkeypatch, "nvfp4")
+    with pytest.raises(ValueError, match="must be stored as"):
+        module.load_weights([("ngram_embedding.weight", torch.zeros(8, 80))])
+    with pytest.raises(ValueError, match="requires torch.uint8"):
+        module.load_weights([("ngram_embedding.shard_0.weight", torch.zeros(3, 80))])
+    module.load_weights(
+        [("ngram_embedding.shard_0.weight", torch.zeros(3, 80, dtype=torch.uint8))]
+    )
+    with pytest.raises(ValueError, match="shard 0 missing weight_scale"):
+        module.ngram_embedding.bind_file_shards()
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA or ROCm"
+            ),
+        ),
+    ],
+)
+def test_amd_file_gather_pairs_nvfp4_rows_and_scales(monkeypatch, tmp_path, device):
+    """Codes and block scales arrive in separate files and share the row order."""
+    module = _make_amd_disk_table(monkeypatch, "nvfp4", device)
+    embedding = module.ngram_embedding
+    assert embedding.weight_scale.numel() == 0
+    codes = torch.arange(8 * 80).reshape(8, 80).to(torch.uint8)
+    scales = ((torch.arange(80).reshape(8, 10) + 1) / 4).to(torch.float8_e4m3fn)
+    for suffix, rows in (("weight_scale", scales), ("weight", codes)):
+        path = tmp_path / f"{suffix}.safetensors"
+        save_file(
+            {
+                f"ngram_embedding.shard_{i}.{suffix}": s
+                for i, s in enumerate(rows.split(3))
+            },
+            path,
+        )
+        assert _load_file_shards(module, path) == {f"ngram_embedding.{suffix}"}
+    module.load_weights([("ngram_embedding.weight_scale_2", torch.tensor(0.37))])
+    embedding.quant_method.process_weights_after_loading(embedding)
+    ids = torch.tensor([[7, 0], [3, 3], [6, 2]])
+    embedding._host_ids[:3] = ids
+    if device == "cpu":
+        for name, table in (("weight", codes), ("weight_scale", scales)):
+            embedding._gather_rows(3, name)
+            assert torch.equal(
+                embedding._host_rows[name][:3].view(torch.uint8),
+                table.view(torch.uint8)[ids],
+            )
+    else:
+        embedding.stage_rows(3)
+        result = module(torch.arange(3), torch.tensor([0, 3]), torch.tensor([[1]]))
+        expected = _reference_nvfp4_ple(codes, scales)[ids].flatten(-2)
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
 
 
 def test_dilated_ple_spec_state_rolls_back_before_next_forward() -> None:
@@ -2685,20 +2877,9 @@ def _build_amd_ngram_embedding(
     fp8_checkpoint: bool,
 ) -> tuple[amd_ple_layer.Qwen4ExpNGramEmbedding, torch.Tensor]:
     """Construct and load a small AMD embedding through its checkpoint loader."""
-    _mock_etp_group(monkeypatch)
-    monkeypatch.setattr(embedding_module, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(
-        embedding_module, "get_tensor_model_parallel_world_size", lambda: 1
-    )
-    monkeypatch.setattr(parameter_module, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(
-        parameter_module, "get_tensor_model_parallel_world_size", lambda: 1
-    )
-
-    monkeypatch.setattr(
-        amd_ple_layer,
-        "get_current_vllm_config",
-        lambda: SimpleNamespace(engram_config=SimpleNamespace(cpu_offload=cpu_offload)),
+    _patch_ple_construction(
+        monkeypatch,
+        engram_config=SimpleNamespace(cpu_offload=cpu_offload, host_file_gather=False),
     )
     config = Qwen4ExpTextConfig(
         ngram_size=3,

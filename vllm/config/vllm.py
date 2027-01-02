@@ -121,11 +121,17 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         # graphs are on. Enable this architecture so the published AMD
         # recipe can start.
         # Glimmer uses dedicated decoder kernels on ROCm as well as CUDA.
+        # Qwen4 dispatches by the actual token count and replays its QSA
+        # and PLE state updates eagerly between graph segments.
         return frozenset(
             {
                 "DeepseekV41ForCausalLM",
                 "MuseGlimmerForCausalLM",
                 "MuseGlimmerForConditionalGeneration",
+                "Qwen4ExpForCausalLM",
+                "Qwen4ExpForConditionalGeneration",
+                "Qwen4MoeForConditionalGeneration",
+                "Qwen4ExpMTP",
             }
         )
     return DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES

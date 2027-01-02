@@ -740,13 +740,13 @@ def test_dsa_models_default_to_mrv2_and_breakable_cudagraph(
         ("GlmMoeDsaForCausalLM", False, True),
         ("GlmMoeDsaForCausalLM", True, False),
         ("Qwen4ExpForCausalLM", False, True),
-        ("Qwen4ExpForCausalLM", True, False),
+        ("Qwen4ExpForCausalLM", True, True),
         ("Qwen4ExpForConditionalGeneration", False, True),
-        ("Qwen4ExpForConditionalGeneration", True, False),
+        ("Qwen4ExpForConditionalGeneration", True, True),
         ("Qwen4MoeForConditionalGeneration", False, True),
-        ("Qwen4MoeForConditionalGeneration", True, False),
+        ("Qwen4MoeForConditionalGeneration", True, True),
         ("Qwen4ExpMTP", False, True),
-        ("Qwen4ExpMTP", True, False),
+        ("Qwen4ExpMTP", True, True),
     ],
 )
 def test_breakable_cudagraph_platform_default(
@@ -1806,37 +1806,23 @@ def test_engram_draft_config_validates_target(
 
 
 @pytest.mark.parametrize(
-    ("architecture", "layer_field", "rocm", "expect_error"),
+    ("architecture", "layer_field", "platform", "expect_error"),
     [
-        pytest.param(
-            "DeepseekV41ForCausalLM", "engram_layer_ids", False, True, id="deepseek"
-        ),
-        pytest.param(
-            "Qwen4ExpForCausalLM", "ple_layer_ids", True, True, id="qwen4exp_rocm"
-        ),
-        pytest.param(
-            "Qwen4ExpForCausalLM", "ple_layer_ids", False, False, id="qwen4exp_cuda"
-        ),
-        pytest.param(
-            "Qwen4MoeForConditionalGeneration",
-            "ple_layer_ids",
-            False,
-            False,
-            id="qwen4_cuda",
-        ),
-        pytest.param(
-            "Qwen4MoeForConditionalGeneration",
-            "ple_layer_ids",
-            True,
-            True,
-            id="qwen4_rocm",
-        ),
+        ("DeepseekV41ForCausalLM", "engram_layer_ids", "CUDA", True),
+        ("Qwen4ExpForCausalLM", "ple_layer_ids", "CPU", True),
+        ("Qwen4ExpForCausalLM", "ple_layer_ids", "CUDA", False),
+        ("Qwen4ExpForCausalLM", "ple_layer_ids", "ROCM", False),
+        ("Qwen4MoeForConditionalGeneration", "ple_layer_ids", "CUDA", False),
+        ("Qwen4MoeForConditionalGeneration", "ple_layer_ids", "ROCM", False),
+        ("Qwen4MoeForConditionalGeneration", "ple_layer_ids", "CPU", True),
     ],
 )
 def test_engram_host_file_gather_requires_cuda_qwen4exp(
-    monkeypatch, architecture, layer_field, rocm, expect_error
+    monkeypatch, architecture, layer_field, platform, expect_error
 ):
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: not rocm)
+    from vllm.platforms.interface import PlatformEnum
+
+    monkeypatch.setattr(current_platform, "_enum", PlatformEnum[platform])
     model = cast(
         ModelConfig,
         SimpleNamespace(
