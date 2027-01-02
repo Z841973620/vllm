@@ -279,7 +279,7 @@ def _make_capture_runner(captured: bool) -> GPUModelRunner:
     runner.pcp_manager = None
     runner.intermediate_tensors = None
     runner.block_tables = None
-    runner.attn_groups = None
+    runner.target_attn_groups = None
     runner.kv_cache_config = None
     runner.use_aux_hidden_state_outputs = False
     runner.kv_connector = model_runner_module.NO_OP_KV_CONNECTOR

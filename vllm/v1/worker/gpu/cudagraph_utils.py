@@ -1032,6 +1032,8 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
         runner.kv_caches.clear()
     if hasattr(runner, "attn_groups"):
         runner.attn_groups.clear()
+    if hasattr(runner, "target_attn_groups"):
+        runner.target_attn_groups.clear()
     if hasattr(runner, "kv_cache_config"):
         del runner.kv_cache_config
     # Dropping the manager releases the profiling graphs and throwaway pool.

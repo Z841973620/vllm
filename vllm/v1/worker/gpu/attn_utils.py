@@ -324,6 +324,21 @@ def init_attn_backend(
     return attn_groups, attn_cg_support_info, kernel_block_sizes
 
 
+def get_dflash_target_groups(
+    attn_groups: list[list[AttentionGroup]],
+    target_layer_names: set[str],
+) -> list[list[AttentionGroup]]:
+    """Keep target and shared groups at their original KV cache group IDs.
+
+    DFlash builds its own query metadata. Draft-only builders must not
+    constrain graph capture or be called with the target's capture shapes.
+    """
+    return [
+        [g for g in groups if not target_layer_names.isdisjoint(g.layer_names)]
+        for groups in attn_groups
+    ]
+
+
 def get_attn_cg_support(
     attn_groups: list[list[AttentionGroup]],
     vllm_config: VllmConfig,

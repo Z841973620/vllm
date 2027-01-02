@@ -47,6 +47,7 @@ from vllm.v1.worker.gpu import attn_utils
 from vllm.v1.worker.gpu.attn_utils import (
     FastPrefillHelper,
     get_attn_cg_support,
+    get_dflash_target_groups,
     get_query_lens_mismatch_unsupported_backend,
 )
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -191,8 +192,18 @@ def test_attention_checks_preserve_global_and_target_scoped_support():
         is None
     )
 
+    # DFlash builds metadata independently. Preserve cache group indices,
+    # even when a whole group belongs to the drafter, and keep the original
+    # group lists intact for KV binding and zeroing.
+    all_groups = [[draft_group], [target_group, draft_group]]
+    filtered = get_dflash_target_groups(all_groups, {"target"})
+    assert filtered == [[], [target_group]]
+    assert all_groups == [[draft_group], [target_group, draft_group]]
+    assert get_attn_cg_support(filtered, None) == target_only
+
     # Shared target/draft groups still participate in target-scoped checks.
     draft_group.layer_names.append("target")
+    assert get_dflash_target_groups(all_groups, {"target"}) == all_groups
     target_with_shared_group = get_attn_cg_support(
         groups,
         None,

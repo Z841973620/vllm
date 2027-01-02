@@ -93,6 +93,8 @@ from vllm.v1.worker.gpu.async_utils import (
 from vllm.v1.worker.gpu.attn_utils import (
     FastPrefillHelper,
     build_slot_mappings_by_layer,
+    get_attn_cg_support,
+    get_dflash_target_groups,
     get_kv_cache_spec,
     init_attn_backend,
     init_kv_cache,
@@ -664,7 +666,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         target_attn_layer_names = None
         if isinstance(self.speculator, DraftModelSpeculator):
-            # Adaptive verification validates target attention separately.
+            # Adaptive verification and DFlash can check target attention separately.
             target_attn_layer_names = {
                 layer_name
                 for group in self.kv_cache_config.kv_cache_groups
@@ -685,6 +687,33 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.device,
                 draft_layer_names=draft_attn_layer_names,
             )
+        self.target_attn_groups = self.attn_groups
+        if (
+            target_attn_layer_names
+            and self.speculative_config is not None
+            and self.speculative_config.use_dflash()
+        ):
+            # DFlash (including DFlash2) builds its own attention metadata
+            # and checks its own graph support. Other drafters such as MTP
+            # can reuse target metadata. Keep the full group list for KV
+            # initialization, block zeroing and the draft model setup.
+            target_groups = get_dflash_target_groups(
+                self.attn_groups, target_attn_layer_names
+            )
+            target_support = get_attn_cg_support(target_groups, self.vllm_config)
+            if (
+                target_support.min_cg_support.value
+                > attn_cg_support.min_cg_support.value
+            ):
+                logger.info_once(
+                    "Checking DFlash target graph support separately from "
+                    "draft backend %s (%s -> %s).",
+                    attn_cg_support.min_cg_attn_backend,
+                    attn_cg_support.min_cg_support,
+                    target_support.min_cg_support,
+                )
+                self.target_attn_groups = target_groups
+                attn_cg_support = target_support
         additional_attn_cg_support = self.model_state.get_additional_cg_support()
         attn_cg_support = attn_cg_support.narrow(*additional_attn_cg_support)
         # The speculator clears the flag at load time when the checkpoint has
@@ -1120,7 +1149,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         input_buffers,
                         self.intermediate_tensors,
                         self.block_tables,
-                        self.attn_groups,
+                        self.target_attn_groups,
                         self.kv_cache_config,
                         pcp_manager=self.pcp_manager,
                         has_lora=self.lora_config is not None,
@@ -1132,7 +1161,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
                         self.block_tables,
-                        self.attn_groups,
+                        self.target_attn_groups,
                         self.kv_cache_config,
                     )
                     if self.speculator is not None:
@@ -1633,7 +1662,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             batch, tables, self.kv_cache_config, self.req_states.num_computed_tokens.gpu
         )
         metadata = self.model_state.prepare_attn(
-            batch, desc.cg_mode, tables, slots, self.attn_groups, self.kv_cache_config
+            batch,
+            desc.cg_mode,
+            tables,
+            slots,
+            self.target_attn_groups,
+            self.kv_cache_config,
         )
         return (
             batch,
@@ -2023,7 +2057,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mappings, self.kv_cache_config
             )
             assert block_tables is not None
-            attn_groups = self.attn_groups
+            attn_groups = self.target_attn_groups
             if dummy_run and is_profile and not valid_dummy_state_slots:
                 # Mamba layers take a cheap warmup path with no metadata;
                 # attention metadata is still built so those kernels tune.
@@ -2510,6 +2544,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_caches.clear()
         if hasattr(self, "attn_groups"):
             self.attn_groups.clear()
+        if hasattr(self, "target_attn_groups"):
+            self.target_attn_groups.clear()
         if hasattr(self, "kv_cache_config"):
             del self.kv_cache_config
         if hasattr(self, "model_state") and self.model_state.supports_mm_inputs:
