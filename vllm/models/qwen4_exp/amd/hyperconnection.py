@@ -25,11 +25,13 @@ Typical usage inside a transformer decoder layer::
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
 )
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.platforms import current_platform
 
 from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
@@ -42,6 +44,22 @@ from .ops.hc import (
     hc_gate_mix,
     hc_silu,
 )
+
+# (hc_count, hidden_size, hc_lowrank) built into csrc/rocm/qwen4_hc_rdna3.cu.
+_HC_RDNA3_SHAPES = ((4, 2560, 320), (4, 2048, 256))
+
+
+def _hc_rdna3_supported(hc_count: int, hidden_size: int, hc_lowrank: int) -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx1100
+
+    return (
+        on_gfx1100()
+        and hasattr(torch.ops._rocm_C, "qwen4_hc_combine_mix")
+        and hasattr(torch.ops._rocm_C, "qwen4_hc_up_mix")
+        and (hc_count, hidden_size, hc_lowrank) in _HC_RDNA3_SHAPES
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +92,12 @@ class GatedResidual(nn.Module):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.use_combine = use_combine
+        self.hc_rdna3 = (
+            use_combine
+            and not envs.VLLM_BATCH_INVARIANT
+            and config.params_dtype == torch.float16
+            and _hc_rdna3_supported(self.hc_count, self.hidden_size, self.lora_rank)
+        )
 
         norm_size = (
             self.hyper_hidden_size if config.hc_per_branch_norm else config.hidden_size
@@ -161,6 +185,30 @@ class GatedResidual(nn.Module):
         block's mix. Its combine with ``block_output`` is fused with this
         module's input RMSNorm.
         """
+        # Keep dynamic torch.compile graphs on the original custom ops.
+        rdna3 = (
+            self.hc_rdna3
+            and not torch.compiler.is_compiling()
+            # A LoRA wrapper must still apply its adapter delta.
+            and isinstance(self.input_mix_weight_up, ReplicatedLinear)
+            and isinstance(
+                self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
+            )
+            and hidden_states.dtype == torch.float16
+            and prev_block_output.dtype == prev_injection.dtype == torch.float16
+        )
+        if rdna3 and 1 <= hidden_states.shape[0] <= 2:
+            out, block_input, injection = torch.ops._rocm_C.qwen4_hc_combine_mix(
+                hidden_states.contiguous(),
+                prev_block_output.contiguous(),
+                prev_injection.contiguous(),
+                self.hc_norm.weight,
+                self.input_mix_weight_down_block_inject.weight,
+                self.input_mix_weight_up.weight,
+                self.config.rms_norm_eps,
+            )
+            return out, block_input, injection
+
         hidden_states, xn = hc_combine_norm(
             hidden_states,
             prev_block_output,
@@ -174,6 +222,11 @@ class GatedResidual(nn.Module):
             # produce injection logits for combine
             split_sizes = [self.lora_rank, self.hc_count, self.pad_size]
             down_and_injection = self.input_mix_weight_down_block_inject(xn)
+            if rdna3 and 3 <= hidden_states.shape[0] <= 32:
+                block_input, injection = torch.ops._rocm_C.qwen4_hc_up_mix(
+                    down_and_injection, xn, self.input_mix_weight_up.weight
+                )
+                return hidden_states, block_input, injection
             lora, injection, _ = down_and_injection.split(split_sizes, dim=-1)
         else:
             lora = self.input_mix_weight_down(xn)

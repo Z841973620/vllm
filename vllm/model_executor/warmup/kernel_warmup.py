@@ -228,8 +228,15 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         from vllm.model_executor.warmup.rocm_segmented_attn_autotune_warmup import (
             rocm_segmented_attn_autotune_warmup,
         )
+        from vllm.platforms.rocm import on_gfx115x
 
         rocm_segmented_attn_autotune_warmup(worker)
+        if enable_jit_warmup and on_gfx115x():
+            from vllm.model_executor.warmup.rocm_rdna_hybrid_moe_warmup import (
+                rocm_rdna_hybrid_moe_warmup,
+            )
+
+            rocm_rdna_hybrid_moe_warmup(worker)
 
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)

@@ -371,9 +371,12 @@ class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
             routing_tables=layer._expert_routing_tables(),
         )
 
-        if self.wna16_backend == WNA16MoEBackend.ZEN_CPU:
-            # Monolithic experts route inside apply(), so like the unquantized
-            # CPU path they need the router config that only the layer carries.
+        if self.wna16_backend in (
+            WNA16MoEBackend.ZEN_CPU,
+            WNA16MoEBackend.RDNA_HYBRID,
+        ):
+            # Zen CPU needs the router config on the layer. RDNA hybrid
+            # preallocates its decode slot tensors before graph capture.
             self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:

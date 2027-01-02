@@ -127,6 +127,34 @@ def test_moe_wna16_accepts_channelwise_gptq_activation_order():
             False,
             "group-wise scales",
         ),
+        (
+            WNA16MoEBackend.RDNA_HYBRID,
+            QuantizationArgs(
+                num_bits=4,
+                type=QuantizationType.INT,
+                strategy=QuantizationStrategy.GROUP,
+                symmetric=False,
+                dynamic=False,
+                group_size=128,
+            ),
+            True,
+            False,
+            "asymmetric",
+        ),
+        (
+            WNA16MoEBackend.RDNA_HYBRID,
+            QuantizationArgs(
+                num_bits=4,
+                type=QuantizationType.INT,
+                strategy=QuantizationStrategy.GROUP,
+                symmetric=True,
+                dynamic=False,
+                group_size=32,
+            ),
+            False,
+            False,
+            "group size",
+        ),
     ],
 )
 def test_wna16_oracle_rejects_incompatible_quant_structures(
@@ -147,6 +175,89 @@ def test_wna16_oracle_rejects_incompatible_quant_structures(
 
     assert reason is not None
     assert expected in reason
+
+
+@pytest.mark.parametrize(
+    "backend", [WNA16MoEBackend.RDNA3, WNA16MoEBackend.RDNA_HYBRID]
+)
+@pytest.mark.parametrize("may_have_bias,has_bias", [(False, True), (True, False)])
+def test_rdna_rejects_expert_bias(backend, may_have_bias, has_bias):
+    """CT can pass may_have_bias=False even when the layer declares expert bias."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+
+    cfg = make_dummy_moe_config(hidden_dim=128, intermediate_size=128)
+    cfg.has_bias = has_bias
+    args = QuantizationArgs(
+        num_bits=4,
+        type=QuantizationType.INT,
+        strategy=QuantizationStrategy.GROUP,
+        symmetric=True,
+        dynamic=False,
+        group_size=128,
+    )
+    reason = _backend_incompatibility_reason(
+        backend=backend,
+        moe_config=cfg,
+        quant_config=args,
+        may_have_zp=False,
+        may_have_bias=may_have_bias,
+        allow_tile_padding=True,
+    )
+    assert reason == "expert bias is not supported"
+
+
+def test_rdna_hybrid_load_prepares_decode_slots(monkeypatch):
+    """Load a CT checkpoint on CPU and check the buffers needed before capture."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.experts import (
+        rdna_hybrid_w4a16_moe as hybrid,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_wna16 import (  # noqa: E501
+        CompressedTensorsWNA16MoEMethod,
+    )
+
+    monkeypatch.setattr(hybrid, "rdna_hybrid_w4a16_moe_kernel_available", lambda: True)
+    monkeypatch.setattr(hybrid, "num_compute_units", lambda: 40)
+    monkeypatch.setattr(hybrid, "_pad_rows_off_cache_cliff", lambda w: w)
+    args = QuantizationArgs(
+        num_bits=4,
+        type=QuantizationType.INT,
+        strategy=QuantizationStrategy.GROUP,
+        symmetric=True,
+        dynamic=False,
+        group_size=128,
+    )
+    cfg = make_dummy_moe_config(
+        num_experts=4, experts_per_token=4, hidden_dim=128, intermediate_size=128
+    )
+    cfg.device = "cpu"
+    cfg.moe_backend = "rdna_hybrid"
+    method = CompressedTensorsWNA16MoEMethod(args, None, cfg)
+    layer = torch.nn.Module()
+    layer._expert_routing_tables = lambda: (None, None, None)
+    with torch.device("cpu"):
+        method.create_weights(
+            layer,
+            num_experts=4,
+            hidden_size=128,
+            intermediate_size_per_partition=128,
+            params_dtype=torch.bfloat16,
+        )
+        layer.w13_weight_packed.data.fill_(0x76543210)
+        layer.w2_weight_packed.data.fill_(0x76543210)
+        method.process_weights_after_loading(layer)
+
+    assert method.wna16_backend == WNA16MoEBackend.RDNA_HYBRID
+    assert torch.all(layer.w13_weight == 0x75316420)
+    assert torch.all(layer.w2_weight == 0x75316420)
+    assert method.moe_kernel is not None
+    experts = method.moe_kernel.fused_experts
+    assert isinstance(experts, hybrid.RDNAHybridW4A16Experts)
+    assert experts._cached_inv_perm_buf is not None
+    for m in range(1, experts.MAX_SKINNY_BATCH_SIZE + 1):
+        slots = experts._num_slots(m, cfg.experts_per_token, cfg.num_experts)
+        assert experts._arange(slots).tolist() == list(range(slots))
+        assert experts._cached_inv_perm_buf.numel() >= m * cfg.experts_per_token + 1
 
 
 def test_compressed_tensors_nfirst_weights_pass_through_for_triton():

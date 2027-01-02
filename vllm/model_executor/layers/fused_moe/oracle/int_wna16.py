@@ -63,6 +63,7 @@ class WNA16MoEBackend(Enum):
     XPU = "XPU"
     EMULATION = "EMULATION"
     RDNA3 = "RDNA3"
+    RDNA_HYBRID = "RDNA_HYBRID"
 
 
 def backend_to_kernel_cls(
@@ -119,6 +120,12 @@ def backend_to_kernel_cls(
         )
 
         return [Rdna3WNA16Experts]
+    elif backend == WNA16MoEBackend.RDNA_HYBRID:
+        from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (  # noqa: E501
+            RDNAHybridW4A16Experts,
+        )
+
+        return [RDNAHybridW4A16Experts]
     else:
         raise ValueError(f"Unknown WNA16 MoE backend: {backend.value}")
 
@@ -133,6 +140,7 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
     backends = [
         # Native HIP kernel, gated on gfx1100 by _supports_current_device().
         WNA16MoEBackend.RDNA3,
+        *([WNA16MoEBackend.RDNA_HYBRID] if current_platform.is_rocm() else []),
         WNA16MoEBackend.FLASHINFER_TRTLLM,
         WNA16MoEBackend.MARLIN,
         WNA16MoEBackend.BATCHED_MARLIN,
@@ -154,17 +162,34 @@ def _backend_incompatibility_reason(
     if backend == WNA16MoEBackend.FLASHINFER_TRTLLM and (may_have_zp or may_have_bias):
         return "zero points and bias are not supported"
 
-    if backend == WNA16MoEBackend.RDNA3:
+    if backend in (WNA16MoEBackend.RDNA3, WNA16MoEBackend.RDNA_HYBRID):
         if not isinstance(quant_config, QuantizationArgs):
             return "only compressed-tensors checkpoints are supported"
         if may_have_zp:
             return "asymmetric checkpoints are not supported"
-        if may_have_bias:
+        if may_have_bias or moe_config.has_bias:
             return "expert bias is not supported"
         if quant_config.actorder == "group":
             return "group activation ordering is not supported"
         if quant_config.strategy != QuantizationStrategy.GROUP:
             return "only group-wise scales are supported"
+        if backend == WNA16MoEBackend.RDNA_HYBRID:
+            from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (  # noqa: E501
+                SUPPORTED_GROUP_SIZES,
+            )
+
+            if quant_config.group_size not in SUPPORTED_GROUP_SIZES:
+                return f"group size must be one of {SUPPORTED_GROUP_SIZES}"
+            if moe_config.in_dtype not in (torch.float16, torch.bfloat16):
+                return "only float16 and bfloat16 activations are supported"
+            if (
+                moe_config.hidden_dim % quant_config.group_size
+                or moe_config.intermediate_size_per_partition % quant_config.group_size
+            ):
+                return (
+                    "the hidden size and intermediate size per partition must be "
+                    "multiples of the group size"
+                )
 
     from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
     from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
@@ -244,6 +269,7 @@ def map_wna16_backend(runner_backend: MoEBackend) -> WNA16MoEBackend:
         "flashinfer_trtllm": WNA16MoEBackend.FLASHINFER_TRTLLM,
         "emulation": WNA16MoEBackend.EMULATION,
         "rdna3": WNA16MoEBackend.RDNA3,
+        "rdna_hybrid": WNA16MoEBackend.RDNA_HYBRID,
     }
     if backend := mapping.get(runner_backend):
         return backend
@@ -453,8 +479,8 @@ def make_wna16_moe_kernel(
         Int4EmulationTritonExperts,
         Rdna3WNA16Experts,
     )
-    if backend == WNA16MoEBackend.HUMMING:
-        allowed_experts += tuple(backend_to_kernel_cls(WNA16MoEBackend.HUMMING))
+    if backend in (WNA16MoEBackend.HUMMING, WNA16MoEBackend.RDNA_HYBRID):
+        allowed_experts += tuple(backend_to_kernel_cls(backend))
     assert experts_cls in allowed_experts
 
     is_monolithic = experts_cls.is_monolithic()
@@ -1669,6 +1695,12 @@ def convert_to_wna16_moe_kernel_format(
             w2_scale,
             quant_config.group_size,
         )
+    elif backend == WNA16MoEBackend.RDNA_HYBRID:
+        from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (  # noqa: E501
+            _process_weights_rdna_hybrid,
+        )
+
+        return _process_weights_rdna_hybrid(w13, w2, w13_scale, w2_scale)
     elif backend == WNA16MoEBackend.CPU:
         return _process_weights_cpu(
             quant_config,

@@ -3,7 +3,7 @@
 """Hybrid W4A16 kernel: Triton for prefill, HIP skinny for decode.
 
 Routes based on the activation shape:
-  M <= MAX_SKINNY_BATCH_SIZE and K*M <= MEDIUM_SKINNY_LIMIT_ELEMENTS:
+  M <= _max_skinny_batch_size() within the LDS limit (unbounded on gfx115x):
       HIP skinny GEMM (wvSplitK_int4_g)
   otherwise: Triton W4A16 fused dequant GEMM
 
@@ -49,6 +49,14 @@ def _on_gfx1x() -> bool:
     return on_gfx1x()
 
 
+def _on_gfx115x() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx115x
+
+    return on_gfx115x()
+
+
 def _on_gfx1151() -> bool:
     if not current_platform.is_rocm():
         return False
@@ -60,7 +68,9 @@ def _on_gfx1151() -> bool:
 # Maximum activation rows supported by HIP skinny (Python M maps to C++ N_in).
 # When K*M exceeds regular LDS capacity, the C++ medium kernel caches the
 # prefix in LDS and reads the remaining activation elements from global memory.
+# On gfx115x deep-K shapes are processed in LDS-sized chunks.
 MAX_SKINNY_BATCH_SIZE = 5
+MAX_SKINNY_BATCH_SIZE_GFX1151 = 8
 # 64 KiB per-workgroup LDS limit expressed in fp16 elements.
 # (AMD RDNA has 128 KiB total LDS per CU, but 64 KiB per workgroup.)
 LDS_CAPACITY_ELEMENTS = 64 * 1024 // 2  # 32768 fp16 elements
@@ -190,6 +200,77 @@ _GFX1X_PREFILL_OVERRIDES: dict[tuple[int, int, int], tuple[int, int, int, int, i
 }
 
 
+def _gfx1151_bf16_decode_tile(
+    M: int, N: int, K: int, group_size: int
+) -> tuple[int, int, int, int] | None:
+    """bf16 (BLOCK_M, BLOCK_N, BLOCK_K, num_warps) for 9 <= M <= 128 (decode
+    batches, speculative-decoding verify) where it beats the ladder below;
+    None keeps the ladder.
+
+    Swept on gfx1151 over 25 Qwen3, Qwen3.8 and SmolLM2 shapes at group sizes
+    32, 64 and 128. At 33..64 the ladder's (64, 64, 32, 4) falls to about
+    30 GB/s on wide-N layers.
+    """
+    if M <= 8 or M > 128:
+        return None
+    tall = K >= 2 * N
+    if M <= 16:
+        return (16, 32, 128, 2) if group_size >= 128 else None
+    if M <= 32:
+        return None
+    if M <= 64:
+        if group_size == 32:
+            return (64, 32, 32, 4) if not tall and N >= 2 * K else None
+        return (64, 64, 64, 4) if tall else (64, 32, 64, 2)
+    if group_size == 32:
+        return (128, 128, 32, 8) if tall else (128, 64, 32, 8)
+    return (128, 64, 64, 8) if tall else None
+
+
+def _select_skinny_gfx1151_config(
+    M: int, N: int, K: int, group_size: int, dtype: torch.dtype
+) -> tuple[int, int, int, int, int | None]:
+    """Select the gfx1151 tile, warp count and optional pipeline depth."""
+    num_stages = None
+    override = _GFX1X_PREFILL_OVERRIDES.get((group_size, K, N)) if M <= 128 else None
+    if dtype == torch.bfloat16 and 8 < M <= 64:
+        # Tuned at M=128; 2-4x slower than the ladder at 9..64.
+        override = None
+    bf16_tile = (
+        _gfx1151_bf16_decode_tile(M, N, K, group_size)
+        if dtype == torch.bfloat16 and override is None
+        else None
+    )
+    if bf16_tile is not None:
+        BLOCK_M, BLOCK_N, BLOCK_K, num_warps = bf16_tile
+    elif override is not None:
+        BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages = override
+    elif M <= 32:
+        BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 32, 32, 128, 4
+    elif M <= 64:
+        BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 64, 64, 32, 4
+    elif M <= 128:
+        if K >= 2 * N:  # tall K (e.g. down_proj)
+            BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 64, 16, 64, 1
+        elif N > K:  # wide N (e.g. qkv_proj, gate_up_proj)
+            BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 64, 64, 64, 4
+        else:  # N ~= K (e.g. o_proj)
+            BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 64, 32, 64, 4
+    elif M <= 1024:
+        if K >= 2 * N:  # tall K (e.g. down_proj)
+            BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 64, 64, 64, 4
+        elif N >= 4 * K:  # very wide N (e.g. gate_up_proj)
+            BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 128, 64, 64, 8
+        else:
+            BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 64, 128, 32, 4
+    else:
+        if K >= 2 * N:  # tall K (e.g. down_proj)
+            BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 128, 512, 32, 16
+        else:
+            BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 128, 64, 64, 8
+    return BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages
+
+
 def triton_w4a16_skinny_fmt_gemm(
     a: torch.Tensor,  # [M, K] fp16/bf16
     b_q: torch.Tensor,  # [N, K//8] int32 (ExLlama shuffle packed)
@@ -276,39 +357,9 @@ def triton_w4a16_skinny_fmt_gemm(
             else:
                 BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 128, 128, 32, 8
     elif _on_gfx1151():
-        # Tuned on gfx1151 (Strix Halo, 40 CUs, 32-wide wavefronts)
-        # using Qwen3-4B weight shapes with group_size=128.
-        # Per-shape overrides for known prefill regressions live in a small
-        # lookup table — see _GFX1X_PREFILL_OVERRIDES below. Re-run
-        # benchmarks/kernels/benchmark_rdna_hybrid_w4a16_gemm.py after edits.
-        override = (
-            _GFX1X_PREFILL_OVERRIDES.get((group_size, K, N)) if M <= 128 else None
+        BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages = (
+            _select_skinny_gfx1151_config(M, N, K, group_size, a.dtype)
         )
-        if override is not None:
-            BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages = override
-        elif M <= 32:
-            BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 32, 32, 128, 4
-        elif M <= 64:
-            BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 64, 64, 32, 4
-        elif M <= 128:
-            if K >= 2 * N:  # tall K (e.g. down_proj)
-                BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 64, 16, 64, 1
-            elif N > K:  # wide N (e.g. qkv_proj, gate_up_proj)
-                BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 64, 64, 64, 4
-            else:  # N ~= K (e.g. o_proj)
-                BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 64, 32, 64, 4
-        elif M <= 1024:
-            if K >= 2 * N:  # tall K (e.g. down_proj)
-                BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 64, 64, 64, 4
-            elif N >= 4 * K:  # very wide N (e.g. gate_up_proj)
-                BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 128, 64, 64, 8
-            else:
-                BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 64, 128, 32, 4
-        else:
-            if K >= 2 * N:  # tall K (e.g. down_proj)
-                BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 128, 512, 32, 16
-            else:
-                BLOCK_M, BLOCK_N, BLOCK_K, num_warps = 128, 64, 64, 8
     else:
         num_warps = 4
         if M <= 32:
@@ -427,6 +478,12 @@ def pack_skinny_int4(unpacked: torch.Tensor) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
+def _max_skinny_batch_size() -> int:
+    if _on_gfx1151():
+        return MAX_SKINNY_BATCH_SIZE_GFX1151
+    return MAX_SKINNY_BATCH_SIZE
+
+
 def _pad_activation_rows(x_2d: torch.Tensor) -> torch.Tensor:
     """Copy ``x_2d`` into a row-padded buffer when its row stride is on the cliff.
 
@@ -466,7 +523,9 @@ def _rdna_hybrid_w4a16_apply_impl(
     K = x_2d.shape[1]
     N = w_q.shape[0]
 
-    if M <= MAX_SKINNY_BATCH_SIZE and K * M <= MEDIUM_SKINNY_LIMIT_ELEMENTS:
+    if _max_skinny_batch_size() >= M and (
+        K * M <= MEDIUM_SKINNY_LIMIT_ELEMENTS or _on_gfx115x()
+    ):
         # record_function is not torch.compile-safe; use nullcontext when
         # compiling to keep the op traceable.
         ctx = (

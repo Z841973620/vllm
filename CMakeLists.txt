@@ -1542,7 +1542,18 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     message(STATUS "Building skinny_gemms for archs: ${VLLM_SKINNY_ARCHES}")
     set(VLLM_SKINNY_SRC
       "csrc/rocm/skinny_gemms.cu"
-      "csrc/rocm/skinny_gemms_int4.cu")
+      "csrc/rocm/skinny_gemms_int4.cu"
+      "csrc/rocm/skinny_gemms_int4_n1.cu"
+      "csrc/rocm/skinny_gemms_int4_n2.cu"
+      "csrc/rocm/skinny_gemms_int4_n3.cu"
+      "csrc/rocm/skinny_gemms_int4_n4.cu"
+      "csrc/rocm/skinny_gemms_int4_n5.cu"
+      "csrc/rocm/skinny_gemms_int4_n6.cu"
+      "csrc/rocm/skinny_gemms_int4_n7.cu"
+      "csrc/rocm/skinny_gemms_int4_n8.cu"
+      "csrc/rocm/skinny_gemms_int4_moe_n1.cu"
+      "csrc/rocm/skinny_gemms_int4_moe_n2.cu"
+      "csrc/rocm/skinny_gemms_int4_moe_n4.cu")
     hipify_sources_target(VLLM_SKINNY_HIP_SRCS _rocm_C_skinny "${VLLM_SKINNY_SRC}")
     unset(_VLLM_LAST_HIPIFY_TARGET)
     add_library(_rocm_C_skinny OBJECT ${VLLM_SKINNY_HIP_SRCS})
@@ -1561,13 +1572,20 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     list(APPEND VLLM_ROCM_EXT_FLAGS "-DVLLM_SKIP_SKINNY_GEMMS")
   endif()
 
+  set(VLLM_ROCM_HAS_GFX115X OFF)
+  if(VLLM_GPU_ARCHES MATCHES "gfx115[0-3]")
+    set(VLLM_ROCM_HAS_GFX115X ON)
+    list(APPEND VLLM_ROCM_EXT_SRC "csrc/rocm/moe_wmma_int4_gemm.cu")
+  endif()
+
   set(VLLM_ROCM_HAS_GFX1100 OFF)
   if(VLLM_GPU_ARCHES MATCHES "gfx1100")
     set(VLLM_ROCM_HAS_GFX1100 ON)
     list(APPEND VLLM_ROCM_EXT_SRC
       "csrc/rocm/q_gemm_rdna3.cu"
       "csrc/rocm/q_gemm_rdna3_wmma.cu"
-      "csrc/rocm/moe_q_gemm_rdna3.cu")
+      "csrc/rocm/moe_q_gemm_rdna3.cu"
+      "csrc/rocm/qwen4_hc_rdna3.cu")
   endif()
 
   define_extension_target(
@@ -1584,6 +1602,10 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     target_link_libraries(_rocm_C PRIVATE _rocm_C_skinny)
   else()
     target_compile_definitions(_rocm_C PRIVATE VLLM_SKIP_SKINNY_GEMMS)
+  endif()
+
+  if(VLLM_ROCM_HAS_GFX115X)
+    target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX115X)
   endif()
 
   if(VLLM_ROCM_HAS_GFX1100)

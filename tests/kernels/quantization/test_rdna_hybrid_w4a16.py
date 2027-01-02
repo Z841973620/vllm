@@ -19,7 +19,7 @@ if not current_platform.is_rocm():
 
 pytest.importorskip("triton")
 
-from vllm.platforms.rocm import on_gfx1x  # noqa: E402
+from vllm.platforms.rocm import on_gfx1x, on_gfx115x, on_gfx1151  # noqa: E402
 
 device = "cuda"
 
@@ -95,8 +95,8 @@ def _rdna_hybrid_w4a16_reference(
 @pytest.mark.parametrize("has_zp", [False, True])
 @pytest.mark.parametrize(
     "M",
-    [1, MAX_SKINNY_BATCH_SIZE, MAX_SKINNY_BATCH_SIZE + 1, 64],
-    ids=["M=1_decode", "M=5_decode", "M=6_prefill", "M=64_prefill"],
+    [1, MAX_SKINNY_BATCH_SIZE, MAX_SKINNY_BATCH_SIZE + 1, 8, 9, 64],
+    ids=["M=1_decode", "M=5_decode", "M=6", "M=8", "M=9_prefill", "M=64_prefill"],
 )
 def test_rdna_hybrid_w4a16_apply_matches_reference(dtype, group_size, has_zp, M):
     """Smoke test the registered custom op for both decode and prefill batches.
@@ -158,7 +158,7 @@ def test_rdna_hybrid_w4a16_apply_matches_reference(dtype, group_size, has_zp, M)
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("M", [1, MAX_SKINNY_BATCH_SIZE + 1])
+@pytest.mark.parametrize("M", [1, MAX_SKINNY_BATCH_SIZE + 1, 9])
 def test_rdna_hybrid_w4a16_apply_with_bias(dtype, M):
     """Bias is added correctly on both decode and prefill paths."""
     if not torch.cuda.is_available():
@@ -440,6 +440,31 @@ def test_hybrid_can_implement_group_size(group_size, expected_ok):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "M,K,N,G,expected",
+    [
+        # Wide N at 33..64: the ladder's (64, 64, 32, 4) ran at ~30 GB/s.
+        (48, 5120, 34816, 128, (64, 32, 64, 2)),
+        (48, 5120, 34816, 32, (64, 32, 32, 4)),
+        # A g32 tall-K or non-wide shape keeps the ladder tile.
+        (48, 1024, 256, 32, (64, 64, 32, 4)),
+        # The decode selector starts at M=9; M=8 still keeps the override.
+        (8, 4096, 6144, 128, (128, 64, 128, 8)),
+        # M=32 keeps the ladder rather than taking a 33..64 decode tile.
+        (32, 5120, 34816, 128, (32, 32, 128, 4)),
+        # An overridden (prefill-tuned) shape keeps its override only above 64.
+        (16, 4096, 6144, 128, (16, 32, 128, 2)),
+        (96, 4096, 6144, 128, (128, 64, 128, 8)),
+        # Tall K at 65..128: the ladder's (64, 16, 64, 1) ran at ~10 GB/s on g32.
+        (96, 17408, 5120, 32, (128, 128, 32, 8)),
+    ],
+)
+def test_gfx1151_bf16_decode_tile_selection(M, K, N, G, expected):
+    """bf16 decode-sized M on gfx1151 picks the swept tiles."""
+    tile = hybrid_module._select_skinny_gfx1151_config(M, N, K, G, torch.bfloat16)[:4]
+    assert tile == expected
+
+
 def _hip_skinny_reference(
     a_mk: torch.Tensor,
     w_int4_nk: torch.Tensor,
@@ -462,6 +487,7 @@ def _hip_skinny_reference(
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("has_zp", [False, True])
 @pytest.mark.parametrize(
     "M,K,N,G",
     [
@@ -470,12 +496,76 @@ def _hip_skinny_reference(
         (1, 512, 256, 128),
         (2, 512, 256, 64),
         (3, 256, 512, 64),
+        # M is the kernel's batch dimension; 4 and 5 reach dispatch tuples that
+        # 1..3 never take, and 5 is MAX_SKINNY_BATCH_SIZE.
+        (4, 512, 256, 32),
+        (4, 256, 512, 64),
+        (5, 512, 256, 128),
+        (5, 256, 256, 32),
+        # N == 8 is exactly one packed zero-point word.
+        (1, 256, 8, 32),
+        # K must exceed THRDS * A_CHUNK * UNRL for the K loop to run a whole
+        # unrolled block; every K above is below that bound, so without these
+        # the deep-K path goes untested. 2560 is not a multiple of the 1024 K
+        # step the batch 2 and 4 tuples take, so it also hits the ragged tail.
+        (1, 4096, 256, 128),
+        (2, 2560, 256, 32),
+        (3, 4096, 256, 64),
+        (4, 2560, 256, 128),
+        (5, 4096, 256, 32),
+        # On gfx115x, batch 1 with K == 4096, or symmetric with K a multiple of
+        # 8192, takes a tuple with A_CHUNK = 32 instead of 16. G = 32 is the
+        # tight case there: each lane's A_CHUNK spans exactly one scale group.
+        (1, 4096, 256, 32),
+        (1, 8192, 256, 128),
+        (1, 16384, 256, 64),
+        # Wider outputs reach the gfx1150 / gfx1151 per-target tuples; K
+        # values that are not a multiple of their K step hit the ragged tail.
+        (1, 1536, 2560, 32),
+        (1, 896, 1152, 128),
+        (2, 2048, 1024, 32),
+        (2, 1024, 1024, 64),
+        (4, 1024, 2048, 128),
+        (5, 1024, 2048, 32),
+        # K * batch beyond what LDS holds (32768 fp16 elements), so gfx115x
+        # walks K in chunks; elsewhere the op rejects these, as the layer
+        # routes them to Triton. The per-row window shrinks as the batch grows,
+        # so these cover a single reload and several, with and without a short
+        # final chunk. 20992 is not a multiple of the K step either, so it
+        # crosses a chunk boundary *and* has a ragged K tail.
+        (2, 20480, 512, 64),
+        (3, 16384, 512, 32),
+        (4, 16384, 512, 128),
+        (5, 21504, 512, 32),
+        (5, 20992, 512, 128),
+        # 6..8 rows (gfx1151 only): LDS-resident (4096 * 8 fills it), then
+        # K-chunked; 2560 and 20992 hit the ragged K tail. N = 502 is not a
+        # multiple of the tile's 4 output rows, so it takes wvSplitK_int4_hf_,
+        # once LDS-resident and once K-chunked (symmetric only).
+        (6, 1024, 2048, 32),
+        (7, 2048, 1024, 64),
+        (8, 2048, 512, 128),
+        (7, 2560, 256, 32),
+        (8, 4096, 256, 128),
+        (6, 8192, 512, 64),
+        (7, 16384, 512, 32),
+        (8, 20480, 512, 128),
+        (8, 20992, 512, 32),
+        (8, 2048, 502, 64),
+        (7, 8192, 502, 64),
     ],
 )
-def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G):
+def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G, has_zp):
     """Test HIP wvSplitK_int4_g kernel directly via _custom_ops."""
     import vllm._custom_ops as ops
     from vllm.utils.platform_utils import num_compute_units
+
+    if M > MAX_SKINNY_BATCH_SIZE and not on_gfx1151():
+        pytest.skip("6..8 rows are gfx1151 only")
+    if K * M > LDS_CAPACITY_ELEMENTS and not on_gfx115x():
+        pytest.skip("deep-K HIP path is gfx115x only")
+    if has_zp and N % 8:
+        pytest.skip("zero points pack 8 output rows per word")
 
     set_random_seed(0)
 
@@ -489,10 +579,16 @@ def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G):
         dtype
     )
 
-    cu_count = num_compute_units()
-    out = ops.wvSplitK_int4_g(b_packed_i8, a, scales, cu_count, G)
+    zp_nkg = None
+    zp_packed = None
+    if has_zp:
+        zp_nkg = torch.randint(0, 16, (N, K // G), device=device, dtype=torch.int32)
+        zp_packed = _pack_zp_rows_for_kernel(zp_nkg)
 
-    ref = _hip_skinny_reference(a, w_int4_nk, scales, group_size=G, zp_bias=8)
+    cu_count = num_compute_units()
+    out = ops.wvSplitK_int4_g(b_packed_i8, a, scales, cu_count, G, zp_packed)
+
+    ref = _rdna_hybrid_w4a16_reference(a, w_int4_nk, scales, zp_nkg, G, None)
 
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=5e-2)
 
@@ -510,8 +606,13 @@ def test_hip_skinny_wvSplitK_int4_g(dtype, M, K, N, G):
         (1, 256, 256, 64),
         (1, 512, 256, 32),
         (1, 512, 256, 128),
+        (16, 512, 1024, 128),
         (32, 512, 256, 64),
+        (48, 256, 1024, 32),
         (64, 1024, 256, 128),
+        (80, 256, 512, 32),
+        (96, 1024, 256, 32),
+        (96, 1024, 256, 128),
     ],
 )
 def test_rdna_hybrid_w4a16_dispatch(dtype, M, K, N, G):
@@ -655,7 +756,7 @@ def _row_padded_copy(t: torch.Tensor, pad_cols: int) -> torch.Tensor:
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("has_zp", [False, True])
-@pytest.mark.parametrize("M", [1, MAX_SKINNY_BATCH_SIZE + 1])
+@pytest.mark.parametrize("M", [1, MAX_SKINNY_BATCH_SIZE + 1, 9])
 def test_weight_row_padding_does_not_change_results(dtype, has_zp, M):
     """Padding the weight rows is a pure layout change.
 
@@ -748,17 +849,37 @@ def test_process_weights_pads_cliff_rows(K, expected_weight_stride, dist_init):
 
 @pytest.mark.skipif(not on_gfx1x(), reason="Hybrid path is gfx11/gfx12 only")
 @pytest.mark.parametrize(
-    "M,K,expected_path",
+    "M,K,gfx115x,gfx1151,expected_path",
     [
-        (4, 8192, "hip"),
-        (4, 9728, "hip"),
-        (4, 9856, "triton"),
-        (MAX_SKINNY_BATCH_SIZE + 1, 1024, "triton"),
+        (4, 8192, False, False, "hip"),
+        (4, 9728, False, False, "hip"),
+        (4, 9856, False, False, "triton"),
+        (4, 9856, True, False, "hip"),
+        (MAX_SKINNY_BATCH_SIZE + 1, 1024, True, False, "triton"),
+        (MAX_SKINNY_BATCH_SIZE + 1, 1024, True, True, "hip"),
+        (8, 1024, True, True, "hip"),
+        (9, 1024, True, True, "triton"),
     ],
-    ids=["regular_limit", "medium_range", "above_medium", "batch_too_large"],
+    ids=[
+        "regular_limit",
+        "medium_range",
+        "above_medium",
+        "above_medium_gfx115x",
+        "six_rows_off_gfx1151",
+        "six_rows_gfx1151",
+        "eight_rows_gfx1151",
+        "batch_too_large",
+    ],
 )
-def test_rdna_hybrid_w4a16_dispatch_boundaries(M, K, expected_path, monkeypatch):
-    """Route only supported regular and medium skinny shapes to HIP."""
+def test_rdna_hybrid_w4a16_dispatch_boundaries(
+    M, K, gfx115x, gfx1151, expected_path, monkeypatch
+):
+    """Route only supported regular and medium skinny shapes to HIP.
+
+    gfx115x drops the K*M bound, so a shape past the medium limit still goes to
+    HIP there; the batch bound is 5 rows on every target but gfx1151, which
+    takes up to 8.
+    """
     import vllm._custom_ops as ops
 
     N, G = 16, 128
@@ -777,6 +898,8 @@ def test_rdna_hybrid_w4a16_dispatch_boundaries(M, K, expected_path, monkeypatch)
 
     monkeypatch.setattr(ops, "wvSplitK_int4_g", fake_hip)
     monkeypatch.setattr(hybrid_module, "triton_w4a16_skinny_fmt_gemm", fake_triton)
+    monkeypatch.setattr(hybrid_module, "_on_gfx115x", lambda: gfx115x)
+    monkeypatch.setattr(hybrid_module, "_on_gfx1151", lambda: gfx1151)
 
     output = hybrid_module._rdna_hybrid_w4a16_apply_impl(
         x_mk, w_q, scales, None, None, 40, G
