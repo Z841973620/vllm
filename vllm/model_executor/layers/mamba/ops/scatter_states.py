@@ -16,7 +16,11 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 
-@triton.jit
+# See _gather_initial_states_kernel.
+@triton.jit(
+    do_not_specialize=["state_ptr", "stride_state_batch", "stride_indices"],
+    do_not_specialize_on_alignment=["indices_ptr"],
+)
 def _scatter_states_kernel(
     state_ptr,
     src_ptr,
@@ -27,6 +31,7 @@ def _scatter_states_kernel(
     row_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     launch_pdl: tl.constexpr,
+    ALIGNED_STATE: tl.constexpr,
     NULL_BLOCK_ID: tl.constexpr,
 ):
     block_idx = tl.program_id(0)
@@ -42,8 +47,11 @@ def _scatter_states_kernel(
     # Capture and padding rows can contain NaNs. The null block is shared
     # with attention layers that read evicted sliding-window pages under mask.
     mask = mask & (state_idx != NULL_BLOCK_ID)
+    state_row = state_ptr + state_idx * stride_state_batch
+    if ALIGNED_STATE:
+        state_row = tl.multiple_of(state_row, 16)
     values = tl.load(src_ptr + batch_idx * stride_src_batch + offsets, mask=mask)
-    tl.store(state_ptr + state_idx * stride_state_batch + offsets, values, mask=mask)
+    tl.store(state_row + offsets, values, mask=mask)
 
 
 def _scatter_states_warmup_inputs(
@@ -107,5 +115,9 @@ def scatter_states(
         BLOCK_SIZE=block_size,
         num_warps=8,
         launch_pdl=current_platform.is_arch_support_pdl(),
+        ALIGNED_STATE=(
+            state.storage_offset() * state.element_size() % 16 == 0
+            and state.stride(0) * state.element_size() % 16 == 0
+        ),
         NULL_BLOCK_ID=NULL_BLOCK_ID,
     )

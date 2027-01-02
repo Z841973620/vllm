@@ -120,24 +120,24 @@ def _norm_rope(
 
 
 @triton.jit
-def _to_dst_dtype(x, dst, scale):
-    """Round to BF16 like the unfused path, then scale for an FP8 destination."""
+def _to_dst_dtype(x, dst, scale, ACT_DTYPE: tl.constexpr):
+    """Round in the activation dtype before scaling for FP8."""
     out_ty = dst.dtype.element_ty
-    x = x.to(tl.bfloat16)
+    x = x.to(ACT_DTYPE)
     if out_ty.is_fp8():
         x = x.to(tl.float32) / scale
     return x.to(out_ty)
 
 
 @triton.jit
-def _store_rotated(dst, y, o1, o2, scale):
+def _store_rotated(dst, y, o1, o2, scale, ACT_DTYPE: tl.constexpr):
     """Store a normalized head whose first `2 * len(o1)` dims are rotated."""
     HALF: tl.constexpr = o1.shape[0]
     dims = tl.arange(0, y.shape[0])
     rot = tl.arange(0, HALF)
-    tl.store(dst + dims, _to_dst_dtype(y, dst, scale), mask=dims >= 2 * HALF)
-    tl.store(dst + rot, _to_dst_dtype(o1, dst, scale))
-    tl.store(dst + HALF + rot, _to_dst_dtype(o2, dst, scale))
+    tl.store(dst + dims, _to_dst_dtype(y, dst, scale, ACT_DTYPE), mask=dims >= 2 * HALF)
+    tl.store(dst + rot, _to_dst_dtype(o1, dst, scale, ACT_DTYPE))
+    tl.store(dst + HALF + rot, _to_dst_dtype(o2, dst, scale, ACT_DTYPE))
 
 
 @triton.jit(
@@ -216,6 +216,7 @@ def _qsa_prepare_kernel(
         # Main attention: one program per (token, Q or KV head) after the
         # indexer work. RoPE covers the first D // 2 dims, the width of the
         # shared cos/sin table.
+        ACT_DTYPE: tl.constexpr = main_qkv_ptr.dtype.element_ty
         main_pid = pid - num_index_work
         token = (main_pid // (MAIN_HQ + MAIN_HK)).to(tl.int64)
         head = main_pid % (MAIN_HQ + MAIN_HK)
@@ -239,8 +240,8 @@ def _qsa_prepare_kernel(
         x2 = tl.load(src + HALF + rot).to(tl.float32)
         w1 = tl.load(weight_ptr + rot).to(tl.float32) + 1.0
         w2 = tl.load(weight_ptr + HALF + rot).to(tl.float32) + 1.0
-        x1 = (x1 * inv_rms * w1).to(tl.bfloat16).to(tl.float32)
-        x2 = (x2 * inv_rms * w2).to(tl.bfloat16).to(tl.float32)
+        x1 = (x1 * inv_rms * w1).to(ACT_DTYPE).to(tl.float32)
+        x2 = (x2 * inv_rms * w2).to(ACT_DTYPE).to(tl.float32)
         pos = tl.load(pos_ptr + token * pos_stride_token).to(tl.int64)
         if IS_2D_POSITIONS:
             pos_h = tl.load(pos_ptr + pos_stride_axis + token * pos_stride_token)
@@ -263,12 +264,14 @@ def _qsa_prepare_kernel(
                     + (slot % MAIN_PAGE_SIZE) * main_cache_stride_token
                     + kv_head * main_cache_stride_head
                 )
-                _store_rotated(dst, y, o1, o2, main_k_scale)
+                _store_rotated(dst, y, o1, o2, main_k_scale, ACT_DTYPE)
                 v = tl.load(src + MAIN_HK * MAIN_D + dims)
-                tl.store(dst + MAIN_D + dims, _to_dst_dtype(v, dst, main_v_scale))
+                tl.store(
+                    dst + MAIN_D + dims, _to_dst_dtype(v, dst, main_v_scale, ACT_DTYPE)
+                )
         else:
             out = (token * MAIN_HQ + head) * MAIN_D
-            _store_rotated(main_q_out_ptr + out, y, o1, o2, None)
+            _store_rotated(main_q_out_ptr + out, y, o1, o2, None, ACT_DTYPE)
             gate = tl.load(src + MAIN_D + dims)
             tl.store(main_gate_out_ptr + out + dims, gate)
         return
@@ -369,7 +372,7 @@ def _qsa_prepare_kernel(
                 & (compressed_slot < num_compressed_blocks * COMP_PAGE_SIZE)
             )
             state_block = tl.load(state_table_ptr + request * state_table_stride_req)
-            state_block_valid = (state_block >= 0) & (state_block < num_state_blocks)
+            state_block_valid = (state_block > 0) & (state_block < num_state_blocks)
             safe_state_block = tl.maximum(state_block, 0).to(tl.int64)
             group_offsets = tl.arange(0, COMPRESS_RATIO)
             source_positions = end_position - (COMPRESS_RATIO - 1) + group_offsets
@@ -410,9 +413,11 @@ def _qsa_prepare_kernel(
             current = tl.load(current_base + dims[None, :], mask=from_chunk, other=0.0)
             cached = tl.load(cached_base + dims[None, :], mask=from_cache, other=0.0)
             source = tl.where(source_in_chunk[:, None], current, cached).to(tl.float32)
-            # Match the unfused path's BF16 pooled tensor before RMSNorm.
+            # Match the unfused path's pooled activation dtype before RMSNorm.
             pooled = (
-                (tl.sum(source, axis=0) / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
+                (tl.sum(source, axis=0) / COMPRESS_RATIO)
+                .to(k_ptr.dtype.element_ty)
+                .to(tl.float32)
             )
 
             first_position = end_position - (COMPRESS_RATIO - 1)

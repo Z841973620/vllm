@@ -7,7 +7,18 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
+# Index/mask slices (mixed batches) and strides (spec-decode block tables)
+# vary in serving. state_ptr is unspecialized because the pool's size picks
+# the ROCm buffer-op variant; hint row alignment only for suitably aligned pools.
+@triton.jit(
+    do_not_specialize=[
+        "state_ptr",
+        "stride_state_batch",
+        "stride_indices",
+        "stride_has_initial_state",
+    ],
+    do_not_specialize_on_alignment=["indices_ptr", "has_initial_state_ptr"],
+)
 def _gather_initial_states_kernel(
     state_ptr,
     indices_ptr,
@@ -19,6 +30,7 @@ def _gather_initial_states_kernel(
     row_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     launch_pdl: tl.constexpr,
+    ALIGNED_STATE: tl.constexpr,
 ):
     block_idx = tl.program_id(0)
     batch_idx = tl.program_id(1)
@@ -34,8 +46,11 @@ def _gather_initial_states_kernel(
     ).to(tl.int1)
     state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
     state_idx = tl.where(has_initial_state, state_idx, 0)
+    state_row = state_ptr + state_idx * stride_state_batch
+    if ALIGNED_STATE:
+        state_row = tl.multiple_of(state_row, 16)
     values = tl.load(
-        state_ptr + state_idx * stride_state_batch + offsets,
+        state_row + offsets,
         mask=mask & has_initial_state,
         other=0.0,
     )
@@ -83,5 +98,9 @@ def gather_initial_states(
         BLOCK_SIZE=block_size,
         num_warps=8,
         launch_pdl=current_platform.is_arch_support_pdl(),
+        ALIGNED_STATE=(
+            state.storage_offset() * state.element_size() % 16 == 0
+            and state.stride(0) * state.element_size() % 16 == 0
+        ),
     )
     return output

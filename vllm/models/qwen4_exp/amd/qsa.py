@@ -11,6 +11,7 @@ from torch import nn
 from transformers import Qwen4ExpTextConfig
 
 from vllm import _custom_ops as ops
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
@@ -51,18 +52,20 @@ from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
 from .qsa_indexer import QSAIndexer
 
+_QSA_DTYPES = (torch.bfloat16, torch.float16)
 _QSA_CACHE_DTYPES: tuple[CacheDType, ...] = (
     "auto",
     "bfloat16",
+    "float16",
     "fp8",
     "fp8_e4m3",
 )
 
 
 class Qwen4ExpQSABackend(AttentionBackend):
-    """Full-attention backend used by the merged BF16/FP8 QSA owner."""
+    """Full-attention backend used by the merged BF16/FP16/FP8 QSA owner."""
 
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
+    supported_dtypes: ClassVar[list[torch.dtype]] = list(_QSA_DTYPES)
     # fp8/fp8_e4m3: uint8 storage read by the QSA Triton kernel.
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = list(_QSA_CACHE_DTYPES)
     # The owner writes K/V before calling the sparse attention implementation.
@@ -112,7 +115,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             )
         if kv_cache_dtype not in _QSA_CACHE_DTYPES:
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16 or FP8-e4m3 main KV cache"
+                "Qwen4Exp QSA requires a BF16, FP16, or FP8-e4m3 main KV cache"
             )
         self.num_heads = num_heads
         self.head_size = head_size
@@ -177,15 +180,15 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             fp8_dtype = current_platform.fp8_dtype()
             key_cache = key_cache.view(fp8_dtype)
             value_cache = value_cache.view(fp8_dtype)
-        if query.dtype != torch.bfloat16:
-            raise NotImplementedError("Qwen4Exp QSA requires BF16 queries")
-        if key_cache.dtype != torch.bfloat16 and (
+        if query.dtype not in _QSA_DTYPES:
+            raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16 queries")
+        if key_cache.dtype not in _QSA_DTYPES and (
             layer._k_scale_float != 1.0 or layer._v_scale_float != 1.0
         ):
             raise NotImplementedError(
                 "Qwen4Exp QSA with an FP8 KV cache requires unit scales on "
                 "the AMD path (the NVIDIA port's host-side dequant fold is "
-                "not yet ported here). Use bf16 KV caches or unit scales."
+                "not yet ported here). Use bf16/fp16 KV caches or unit scales."
             )
 
         from .ops.qsa import qsa_sparse_paged_attention
@@ -222,12 +225,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         model_config = vllm_config.model_config
         if cache_config is None:
             raise ValueError("Qwen4Exp QSA requires a paged KV cache")
-        if model_config.dtype != torch.bfloat16:
-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
+        if model_config.dtype not in _QSA_DTYPES:
+            raise NotImplementedError("Qwen4Exp QSA requires BF16 or FP16")
         cache_dtype = qsa_kv_cache_dtype(cache_config, prefix)
         if cache_dtype not in _QSA_CACHE_DTYPES:
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16 or FP8-e4m3 main KV cache"
+                "Qwen4Exp QSA requires a BF16, FP16, or FP8-e4m3 main KV cache"
             )
         if getattr(quant_config, "kv_cache_scheme", None) is not None:
             raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
@@ -306,11 +309,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.kv_cache_dtype, model_config
         )
         if (
-            self.kv_cache_dtype not in _QSA_CACHE_DTYPES
-            and self.kv_cache_torch_dtype != torch.bfloat16
+            self.kv_cache_torch_dtype in _QSA_DTYPES
+            and self.kv_cache_torch_dtype != model_config.dtype
         ):
-            raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16 or FP8-e4m3 main KV cache"
+            raise ValueError(
+                "AMD QSA requires unquantized K/V and queries to have the "
+                "same dtype. Use kv_cache_dtype='auto' or FP8."
             )
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
@@ -332,7 +336,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             quant_config=quant_config,
             prefix=f"{prefix}.indexer",
         )
-        # The fused prepare writes BF16 or platform-FP8 K/V.
+        # The fused prepare writes BF16, FP16 or platform-FP8 K/V.
         self.use_fused_qsa_prepare = (
             self.attn_output_gate
             and self.indexer.use_fused_pre_indexer
@@ -373,6 +377,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         return spec
 
+    @eager_break_during_capture
     def _run_qsa(
         self,
         hidden_states: torch.Tensor,

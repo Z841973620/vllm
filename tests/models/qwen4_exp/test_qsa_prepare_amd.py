@@ -77,25 +77,25 @@ def assert_fp8_within_one_ulp(actual: torch.Tensor, expected: torch.Tensor) -> N
     assert bool(((code_diff <= 1) | (abs_diff <= 2**-8)).all())
 
 
-def _make_main_inputs(num_tokens: int) -> dict:
-    """Random main-attention arguments with a paged BF16 cache in vLLM's layout."""
+def _make_main_inputs(num_tokens: int, dtype: torch.dtype) -> dict:
+    """Random main-attention arguments with a paged cache in vLLM's layout."""
     num_blocks = num_tokens // MAIN_PAGE + 2
     cache = torch.zeros(
         num_blocks,
         MAIN_HK,
         MAIN_PAGE,
         2 * MAIN_D,
-        dtype=torch.bfloat16,
+        dtype=dtype,
         device="cuda",
     ).transpose(1, 2)
     slots = torch.randperm(num_blocks * MAIN_PAGE, device="cuda")[:num_tokens]
     slots[-1] = -1
-    norm_weights = torch.randn(2, MAIN_D, dtype=torch.bfloat16, device="cuda") * 0.2
+    norm_weights = torch.randn(2, MAIN_D, dtype=dtype, device="cuda") * 0.2
     return dict(
         main_qkv=torch.randn(
             num_tokens,
             2 * (MAIN_HQ + MAIN_HK) * MAIN_D,
-            dtype=torch.bfloat16,
+            dtype=dtype,
             device="cuda",
         ),
         main_q_norm_weight=norm_weights[0],
@@ -107,7 +107,7 @@ def _make_main_inputs(num_tokens: int) -> dict:
         main_v_scale=1.0,
         # The AMD op hands the gate back through a buffer it does not own.
         main_gate_out=torch.empty(
-            num_tokens, MAIN_HQ, MAIN_D, dtype=torch.bfloat16, device="cuda"
+            num_tokens, MAIN_HQ, MAIN_D, dtype=dtype, device="cuda"
         ),
     )
 
@@ -144,12 +144,16 @@ def _check_main_outputs(main: dict, q_out, gate_out, rope, positions) -> None:
     )
     torch.testing.assert_close(q_out.flatten(1), q, rtol=RTOL, atol=ATOL)
     assert torch.equal(gate_out, gate)
+    # V is only copied. A round trip through BF16 would corrupt FP16 values.
+    assert torch.equal(kv_cache[..., MAIN_D:], cache[..., MAIN_D:])
     torch.testing.assert_close(kv_cache, cache, rtol=RTOL, atol=ATOL)
 
 
 @requires_qsa_kernels
 @pytest.mark.usefixtures("default_vllm_config")
-@pytest.mark.parametrize("indexer_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "indexer_dtype", [torch.bfloat16, torch.float16, torch.float8_e4m3fn]
+)
 @pytest.mark.parametrize(
     "mrope,is_2d_positions,cache_rope_positions,state_size,seq_lens,query_lens,history_lens",
     [
@@ -185,7 +189,8 @@ def test_qsa_fused_prepare_matches_unfused(
     from vllm.model_executor.layers.rotary_embedding import get_rope
 
     if indexer_dtype == torch.float8_e4m3fn:
-        pytest.skip("the AMD QSA indexer cache is bf16-only")
+        pytest.skip("this test covers unquantized AMD QSA indexer caches")
+    dtype = indexer_dtype
 
     # The FP8 comparison below is a one-ulp bound on data this test generates,
     # so an unseeded run decides for itself whether it reproduces a rounding
@@ -206,7 +211,7 @@ def test_qsa_fused_prepare_matches_unfused(
             head_size=256,
             max_position=32768,
             rope_parameters=rope_params,
-            dtype=torch.bfloat16,
+            dtype=dtype,
         )
 
     token_to_req = torch.cat(
@@ -294,7 +299,7 @@ def test_qsa_fused_prepare_matches_unfused(
     fused_raw_storage = torch.zeros(
         num_raw_blocks,
         raw_page_elements + 16,
-        dtype=torch.bfloat16,
+        dtype=dtype,
         device=device,
     )
     fused_raw = torch.as_strided(
@@ -307,7 +312,7 @@ def test_qsa_fused_prepare_matches_unfused(
         for position in range(history_end - history_len, history_end):
             block = int(raw_block_table[request, 0])
             row = fused_raw[block, position % state_size, 0]
-            row[:D] = torch.randn(D, dtype=torch.bfloat16, device=device)
+            row[:D] = torch.randn(D, dtype=dtype, device=device)
             if cache_rope_positions:
                 row[ROPE_POS_OFFSET:].view(torch.int64).copy_(
                     torch.tensor(
@@ -331,14 +336,12 @@ def test_qsa_fused_prepare_matches_unfused(
     )
     unfused_compressed = fused_compressed.clone()
 
-    projected_qk = torch.randn(
-        num_tokens, (HQ + 1) * D, dtype=torch.bfloat16, device=device
-    )
-    q_weight = torch.randn(D, dtype=torch.bfloat16, device=device) * 0.2
-    k_weight = torch.randn(D, dtype=torch.bfloat16, device=device) * 0.2
+    projected_qk = torch.randn(num_tokens, (HQ + 1) * D, dtype=dtype, device=device)
+    q_weight = torch.randn(D, dtype=dtype, device=device) * 0.2
+    k_weight = torch.randn(D, dtype=dtype, device=device) * 0.2
 
     fused_query = torch.empty(num_tokens, HQ, D, dtype=indexer_dtype, device=device)
-    main = _make_main_inputs(num_tokens)
+    main = _make_main_inputs(num_tokens, dtype)
     main_q_out, main_gate_out = qsa_prepare(
         projected_qk[:, : HQ * D],
         projected_qk[:, HQ * D :],

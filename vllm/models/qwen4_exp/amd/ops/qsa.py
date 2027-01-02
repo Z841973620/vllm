@@ -13,7 +13,7 @@ import torch
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import get_cdna_version
+from vllm.platforms.rocm import get_cdna_version, on_gfx1100
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
@@ -250,7 +250,16 @@ def _qsa_mqa_paged_rows_kernel(
     )
 
 
-@triton.jit
+# Counts and slice offsets follow the batch; one variant serves every shape.
+@triton.jit(
+    do_not_specialize=["rows", "num_requests"],
+    do_not_specialize_on_alignment=[
+        "block_indices_ptr",
+        "query_positions_ptr",
+        "token_to_req_ptr",
+        "output_ptr",
+    ],
+)
 def _expand_qsa_indices_kernel(
     block_indices_ptr,
     query_positions_ptr,
@@ -358,12 +367,31 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     IS_FP8: tl.constexpr,
+    SCAN_BLOCK: tl.constexpr = 256,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
     split_id = tl.program_id(2)
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+    # Dynamic bounds avoid padded main-loop iterations for uneven splits.
+    split_tile_start = split_id * NUM_TILES // NUM_SPLITS
+    split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
+    # Avoid loading padding rows at positions < topk
+    split_start = split_tile_start * BLOCK_N
+    split_end = tl.minimum(split_tile_end * BLOCK_N, TOPK)
+    row_end = 0
+    scan_start = split_end
+    while (row_end == 0) & (scan_start > split_start):
+        scan_start = tl.maximum(scan_start - SCAN_BLOCK, split_start)
+        scan_columns = scan_start + tl.arange(0, SCAN_BLOCK)
+        scan_tokens = tl.load(
+            indices_ptr + row * stride_indices_row + scan_columns,
+            mask=scan_columns < split_end,
+            other=-1,
+        )
+        row_end = tl.max(tl.where(scan_tokens >= 0, scan_columns + 1, 0), axis=0)
+    split_tile_end = tl.minimum(split_tile_end, tl.cdiv(row_end, BLOCK_N))
 
     head_offsets = tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, HEAD_DIM)
@@ -383,9 +411,6 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
     softmax_scale_log2: tl.constexpr = (HEAD_DIM**-0.5) * 1.4426950408889634
 
-    # Dynamic bounds avoid padded main-loop iterations for uneven splits.
-    split_tile_start = split_id * NUM_TILES // NUM_SPLITS
-    split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
     for tile in range(split_tile_start, split_tile_end):
         columns = tile * BLOCK_N + column_offsets
         logical_token = tl.load(
@@ -636,7 +661,7 @@ def _compress_qsa_groups_kernel(
         mask=valid_request,
         other=-1,
     )
-    valid_compressor_state_block = (compressor_state_block >= 0) & (
+    valid_compressor_state_block = (compressor_state_block > 0) & (
         compressor_state_block < num_compressor_state_blocks
     )
     valid_row = (
@@ -1107,7 +1132,7 @@ def qsa_select_paged_tokens(
             # Same scores and visible counts; MFMA kernels that read a request's
             # keys once per call (stacked heads for <= 256 rows). FP8 keys take
             # a unit scale plane and Q in bf16 (both exact).
-            fp8 = k_cache.dtype != torch.bfloat16
+            fp8 = k_cache.dtype not in (torch.bfloat16, torch.float16)
             scored_cache, scored_table = k_cache, page_table
             flydsl = (
                 flydsl_layout is not None
@@ -1199,7 +1224,7 @@ def qsa_sparse_paged_attention(
     token_to_req: torch.Tensor,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Run sparse GQA directly over paged bf16 or fp8 K/V caches."""
+    """Run sparse GQA directly over paged bf16, fp16 or fp8 K/V caches."""
     if not q.is_cuda or not HAS_TRITON:
         raise RuntimeError("paged QSA sparse attention requires a GPU and Triton")
     if q.ndim != 3 or k_cache.ndim != 4 or v_cache.shape != k_cache.shape:
@@ -1217,10 +1242,10 @@ def qsa_sparse_paged_attention(
     head_dim = q.shape[2]
     assert head_dim >= 16 and (head_dim & (head_dim - 1)) == 0
     is_fp8 = k_cache.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
-    assert q.dtype == torch.bfloat16
+    assert q.dtype in (torch.bfloat16, torch.float16)
     assert k_cache.dtype == v_cache.dtype
-    assert is_fp8 or k_cache.dtype == torch.bfloat16, (
-        "QSA sparse attention requires BF16 or FP8-e4m3 K/V"
+    assert is_fp8 or k_cache.dtype == q.dtype, (
+        "QSA sparse attention requires K/V in the query dtype or FP8-e4m3"
     )
     assert logical_indices.dtype == block_table.dtype == torch.int32
     assert token_to_req.dtype == torch.int32
@@ -1274,6 +1299,14 @@ def qsa_sparse_paged_attention(
         if cdna_version in (3, 4):
             # FP8 K/V on CDNA3 and CDNA4 is faster with one warp per program.
             partial_warps = 1
+        elif (
+            base_programs >= 1024
+            and 128 <= head_dim <= 256
+            and logical_indices.shape[1] >= 256
+            and on_gfx1100()
+        ):
+            # Narrower tiles win on sufficiently large gfx1100 grids.
+            block_n = 32
     # gfx942 and gfx950 have a 64 KiB LDS limit. One software-pipelining
     # stage keeps the wide TP4 tile within that shared-memory budget.
     partial_stages = 1 if current_platform.is_rocm() else 2
