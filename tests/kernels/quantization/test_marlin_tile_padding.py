@@ -188,6 +188,35 @@ def test_marlin_moe_pad_helpers_shapes():
     assert bias_shards[..., N:].abs().sum() == 0
 
 
+def test_marlin_moe_single_group_down_proj(monkeypatch):
+    """A TP shard with one down-projection group still has grouped gate/up."""
+    from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
+        WNA16MoEBackend,
+        convert_to_wna16_moe_kernel_format,
+    )
+    from vllm.model_executor.layers.quantization.auto_gptq import AutoGPTQConfig
+
+    # Only the weight repack requires CUDA. Exercise the real scale conversion.
+    monkeypatch.setattr(ops, "gptq_marlin_moe_repack", lambda w, *args, **kwargs: w)
+    n, k, group_size = 128, 2048, 128
+    w13_s = torch.arange(2 * n * (k // group_size)).reshape(1, 2 * n, -1).float()
+    w2_s = torch.arange(k).reshape(1, k, 1).float()
+    converted = convert_to_wna16_moe_kernel_format(
+        backend=WNA16MoEBackend.MARLIN,
+        layer=SimpleNamespace(intermediate_size_per_partition=n),
+        quant_config=AutoGPTQConfig(4, group_size, False, True, False, {}, {}),
+        input_dtype=None,
+        w13=torch.empty(1, 2 * n, k // 8, dtype=torch.int32),
+        w2=torch.empty(1, k, n // 8, dtype=torch.int32),
+        w13_scale=w13_s,
+        w2_scale=w2_s,
+    )
+    assert converted is not None
+    expected_w13 = marlin_permute_scales(w13_s[0].T, k, 2 * n, group_size)
+    assert torch.equal(converted[2][0], expected_w13)
+    assert torch.equal(converted[3][0], marlin_permute_scales(w2_s[0].T, n, k, -1))
+
+
 def _gpu_marlin_unsupported() -> bool:
     return not (
         current_platform.is_cuda() and current_platform.has_device_capability(80)
@@ -616,7 +645,7 @@ def test_gptq_marlin_moe_padded_round_trip(shape, group_size):
     )
     group_or_pack = group_size if group_size != -1 else pack
     marlin_w13_s = marlin_moe_permute_scales(
-        s=w13_scales, size_k=n, size_n=w13_scales.shape[2], group_size=group_size
+        s=w13_scales, size_k=k, size_n=w13_scales.shape[2], group_size=group_size
     )
     marlin_w2_s = marlin_moe_permute_scales(
         s=w2_scales,

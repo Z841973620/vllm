@@ -10,7 +10,11 @@ import torch
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Model
-from vllm.model_executor.models.qwen3_dflash2 import _grouped_conv, _score_edges
+from vllm.model_executor.models.qwen3_dflash2 import (
+    DFlash2Qwen3ForCausalLM,
+    _grouped_conv,
+    _score_edges,
+)
 from vllm.model_executor.models.utils import map_draft_quant_config
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -18,6 +22,54 @@ from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
     DFlash2Speculator,
     _build_draft_tree,
 )
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_fp16_dflash2_residual_scaling(complete):
+    """Scale all branches together, including norm epsilon, or none of them."""
+    eps = 1e-6
+    layer = SimpleNamespace(
+        input_layernorm=SimpleNamespace(variance_epsilon=eps),
+        post_attention_layernorm=SimpleNamespace(variance_epsilon=eps),
+    )
+    draft = SimpleNamespace(
+        model=SimpleNamespace(
+            layers=[layer],
+            input_embedding_scale=2.0,
+            norm=SimpleNamespace(variance_epsilon=eps),
+        ),
+        config=SimpleNamespace(
+            hidden_size=128,
+            intermediate_size=256,
+            rms_norm_eps=eps,
+            dflash_config={"input_embedding_scale": 2.0},
+        ),
+    )
+    weights = {}
+    for name, k in (
+        ("self_attn.o_proj", 128),
+        ("mlp.down_proj", 256),
+        ("mlp.up_proj", 128),
+        ("mlp.gate_proj", 128),
+    ):
+        key = f"layers.0.{name}.weight"
+        weights[key + "_packed"] = torch.zeros((8, k // 8), dtype=torch.int32)
+        weights[key + "_scale"] = torch.ones((8, k // 32), dtype=torch.float16)
+    if not complete:
+        del weights["layers.0.mlp.down_proj.weight_packed"]
+    DFlash2Qwen3ForCausalLM._rescale_packed_residual(draft, weights)
+    factor = 1 / 256 if complete else 1.0
+    assert draft.model.input_embedding_scale == 2 * factor
+    assert weights["layers.0.self_attn.o_proj.weight_scale"].eq(factor).all()
+    assert weights["layers.0.mlp.gate_proj.weight_scale"].eq(1).all()
+    for proj in ("up", "down"):
+        assert weights[f"layers.0.mlp.{proj}_proj.weight_scale"].eq(factor**0.5).all()
+    for norm in (
+        layer.input_layernorm,
+        layer.post_attention_layernorm,
+        draft.model.norm,
+    ):
+        assert norm.variance_epsilon == eps * factor**2
 
 
 @pytest.mark.parametrize("block_size", [5, 8])

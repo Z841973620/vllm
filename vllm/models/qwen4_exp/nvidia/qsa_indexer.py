@@ -110,7 +110,7 @@ class QSAIndexer(nn.Module):
         if vllm_config.cache_config is None:
             raise ValueError("QSA requires a paged KV cache")
         if vllm_config.model_config.dtype not in (torch.bfloat16, torch.float16):
-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
+            raise NotImplementedError("Qwen4Exp QSA requires FP16 or BF16")
 
         self.layer_id = int(layer_id)
         self.index_n_heads = int(config.indexer_n_heads)

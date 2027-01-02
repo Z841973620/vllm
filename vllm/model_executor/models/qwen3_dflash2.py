@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Iterable
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -402,6 +404,12 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         draft_config = self.config.dflash_config
+        self._scale_fp16_residual = (
+            vllm_config.model_config.dtype == torch.float16
+            and vllm_config.model_config.hf_text_config.model_type
+            in ("qwen4_moe_text", "qwen4_exp_text")
+            and self.draft_model_config.quantization == "compressed-tensors"
+        )
         softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
         # Candidates index the selector codebooks, which have the draft's
         # vocabulary; the target's vocabulary can be larger.
@@ -410,6 +418,49 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             scale=float(draft_config.get("output_multiplier", 1.0)),
             soft_cap=softcap if softcap > 0 else None,
         )
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        if self._scale_fp16_residual:
+            tensors = dict(weights)
+            self._rescale_packed_residual(tensors)
+            weights = tensors.items()
+        return super().load_weights(weights)
+
+    def _rescale_packed_residual(self, tensors: dict[str, torch.Tensor]) -> None:
+        """Keep the grouped convolution residual stream within FP16 range."""
+        # Scale both residual branches by 1/256. The convolution after each
+        # projection is linear in its input. Split the MLP factor between
+        # up and down to also bound the SwiGLU product, leaving gate intact.
+        factors = {
+            f"layers.{i}.{proj}.weight": (divisor, k)
+            for i in range(len(self.model.layers))
+            for proj, divisor, k in (
+                ("self_attn.o_proj", 256, self.config.hidden_size),
+                ("mlp.up_proj", 16, self.config.hidden_size),
+                ("mlp.down_proj", 16, self.config.intermediate_size),
+            )
+        }
+        # Require a complete set of W4A16 projections packed along K.
+        if not all(
+            key + "_packed" in tensors
+            and key + "_scale" in tensors
+            and tensors[key + "_packed"].dtype == torch.int32
+            and tensors[key + "_packed"].shape[-1] * 8 == k
+            for key, (_, k) in factors.items()
+        ):
+            return
+        for key, (divisor, _) in factors.items():
+            tensors[key + "_scale"] = tensors[key + "_scale"] / divisor
+
+        # RMSNorm(x / s, eps / s**2) = RMSNorm(x, eps). Q/K and context
+        # normalization do not consume the residual and keep their own eps.
+        embedding_scale = self.config.dflash_config.get("input_embedding_scale", 1.0)
+        self.model.input_embedding_scale = float(embedding_scale) / 256
+        eps = self.config.rms_norm_eps / (256 * 256)
+        for layer in self.model.layers:
+            layer.input_layernorm.variance_epsilon = eps
+            layer.post_attention_layernorm.variance_epsilon = eps
+        self.model.norm.variance_epsilon = eps
 
     def compute_candidates(
         self, hidden_states: torch.Tensor

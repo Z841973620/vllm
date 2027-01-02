@@ -711,7 +711,9 @@ def _process_weights_marlin(
     # --- Permute scales ---
     marlin_w13_scales = marlin_moe_permute_scales(
         s=marlin_w13_scales,
-        size_k=layer.intermediate_size_per_partition,
+        # W13 reduces over hidden_size, even if the local intermediate
+        # size is a single group. Use the K-packed shape before repacking.
+        size_k=w13_qweight.shape[1] * pack_factor,
         size_n=marlin_w13_scales.shape[2],
         group_size=group_size,
         is_a_8bit=is_a_8bit,

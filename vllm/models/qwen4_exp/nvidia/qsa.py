@@ -362,7 +362,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
 class Qwen4ExpQSABackend(AttentionBackend):
     """Full-attention backend used by the merged QSA owner."""
 
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
+    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     # fp8/fp8_e4m3: e4m3 bytes in a uint8 cache, written by reshape_and_cache
     # with the layer's per-tensor scales and dequantized on load inside the QSA
     # Triton kernel.
@@ -422,7 +422,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSANvidiaMetadata]):
             )
         if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
+                "Qwen4Exp QSA requires FP16/BF16, FP8-e4m3 or NVFP4 KV"
             )
         self.num_heads = num_heads
         self.head_size = head_size
@@ -656,12 +656,13 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSANvidiaMetadata]):
             k_scale = layer._k_scale_float
             v_scale = layer._v_scale_float
         if query.dtype != layer.q_dtype or key_cache.dtype not in (
+            torch.float16,
             torch.bfloat16,
             torch.float8_e4m3fn,
             torch.uint8,
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires BF16 Q and K/V, or FP8-e4m3 Q and K/V"
+                "Qwen4Exp QSA requires FP16/BF16 Q and K/V, or FP8-e4m3 Q and K/V"
             )
 
         from .ops.qsa import qsa_sparse_paged_attention
@@ -706,7 +707,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if cache_config is None:
             raise ValueError("Qwen4Exp QSA requires a paged KV cache")
         if model_config.dtype not in (torch.bfloat16, torch.float16):
-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
+            raise NotImplementedError("Qwen4Exp QSA requires FP16 or BF16")
         if cache_config.cache_dtype == "nvfp4":
             architecture = model_config.architecture
             speculative_config = vllm_config.speculative_config
@@ -732,7 +733,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             "nvfp4",
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
+                "Qwen4Exp QSA requires FP16/BF16, FP8-e4m3 or NVFP4 KV"
             )
         if getattr(quant_config, "kv_cache_scheme", None) is not None:
             raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
@@ -827,12 +828,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.kv_cache_dtype, model_config
         )
         # uint8 storage must hold e4m3 or nvfp4 bytes (not, e.g., fp8_e5m2).
-        if self.kv_cache_torch_dtype not in (torch.bfloat16, torch.uint8) or (
+        if self.kv_cache_torch_dtype not in (
+            torch.bfloat16,
+            torch.float16,
+            torch.uint8,
+        ) or (
             self.kv_cache_torch_dtype == torch.uint8
             and self.kv_cache_dtype not in ("fp8", "fp8_e4m3", "nvfp4")
         ):
             raise NotImplementedError(
-                "Qwen4Exp QSA requires BF16, FP8-e4m3, or NVFP4 (uint8) cache storage"
+                "QSA requires FP16/BF16, FP8-e4m3, or NVFP4 cache storage"
             )
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
@@ -865,12 +870,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             prefix=f"{prefix}.indexer",
         )
         self.block_topk = self.indexer.token_topk // self.indexer.compress_ratio
-        # An FP8 cache takes FP8 Q with unit scale; BF16 and NVFP4 keep BF16 Q.
-        self.q_dtype = (
-            torch.float8_e4m3fn
-            if self.kv_cache_dtype in ("fp8", "fp8_e4m3")
-            else torch.bfloat16
-        )
+        # An FP8 cache takes FP8 Q with unit scale; float caches use their own dtype.
+        if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+            self.q_dtype = torch.float8_e4m3fn
+        elif self.impl.is_nvfp4:
+            self.q_dtype = torch.bfloat16
+        else:
+            self.q_dtype = self.kv_cache_torch_dtype
         self.flashinfer_qsa_supported = (
             index_group is None
             and not self.impl.is_nvfp4

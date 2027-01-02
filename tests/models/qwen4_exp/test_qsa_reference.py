@@ -1951,6 +1951,9 @@ def test_qsa_block_expansion_correctness() -> None:
         pytest.param(1024, 24, 2, 1600, True, 33, "bf16", id="tp1_r1024"),
         pytest.param(2048, 24, 2, 1600, True, 63, "bf16", id="tp1_r2048_prefill"),
         pytest.param(2048, 24, 2, 1600, False, 63, "bf16", id="tp1_r2048_uniform"),
+        # Turing auto KV: one verification step and a chunk of prefill.
+        pytest.param(5, 2, 1, 272, False, 1, "fp16", id="tp8_spec_fp16"),
+        pytest.param(72, 4, 1, 528, True, 2, "fp16", id="tp4_prefill_fp16"),
         # fp8_e4m3 K/V caches on the TP1 head split.
         pytest.param(1, 24, 2, 1600, True, 2, "fp8", id="tp1_r1_fp8"),
         pytest.param(128, 24, 2, 1568, True, 7, "fp8", id="tp1_r128_fp8"),
@@ -1978,8 +1981,9 @@ def test_qsa_sparse_paged_attention_correctness(
     host-side scale folding.
     """
     torch.manual_seed(2)
-    # One QSA attention problem: bf16 Q and paged K/V, a packed selection with
+    # One QSA attention problem: Q and paged K/V, a packed selection with
     # the trailing count column, block table and row-to-request map.
+    dtype = torch.float16 if kv == "fp16" else torch.bfloat16
     head_dim = 256
     num_selected_pages = 64
     # Keep the newest page outside the synthetic top-k as causal headroom.
@@ -1988,9 +1992,7 @@ def test_qsa_sparse_paged_attention_correctness(
     indexer_budget = 2048
     indexer_compress_ratio = 4
     selection_width = indexer_budget + indexer_compress_ratio - 1
-    q = torch.randn(
-        num_rows, num_query_heads, head_dim, device="cuda", dtype=torch.bfloat16
-    )
+    q = torch.randn(num_rows, num_query_heads, head_dim, device="cuda", dtype=dtype)
     output_gate = torch.randn_like(q)
     kv_cache = torch.randn(
         num_cache_blocks,
@@ -1998,7 +2000,7 @@ def test_qsa_sparse_paged_attention_correctness(
         num_kv_heads,
         2 * head_dim,
         device="cuda",
-        dtype=torch.bfloat16,
+        dtype=dtype,
     )
     k_cache, v_cache = kv_cache.split(head_dim, dim=-1)
     block_table = (
@@ -2054,7 +2056,7 @@ def test_qsa_sparse_paged_attention_correctness(
 
     scale = head_dim**-0.5
 
-    if kv != "bf16":
+    if kv.startswith("fp8"):
         # A fixed non-unit pair (k != v) exercises the host-side scale folding
         # and catches a k/v swap; scales are host floats, as the layer exposes
         # them. Stored values are the scaled ones, as reshape_and_cache does.
@@ -2068,7 +2070,7 @@ def test_qsa_sparse_paged_attention_correctness(
     else:
         k_scale, v_scale = 1.0, 1.0
 
-    actual = torch.full(q.shape, torch.nan, device="cuda", dtype=torch.bfloat16)
+    actual = torch.full(q.shape, torch.nan, device="cuda", dtype=dtype)
     # Poisoned out buffer: the assert below fails if any actual row is left
     # unwritten, which is what lets the caller skip zero-filling it.
     qsa_ops.qsa_sparse_paged_attention(

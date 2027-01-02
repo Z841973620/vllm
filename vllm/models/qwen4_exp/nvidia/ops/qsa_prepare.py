@@ -87,8 +87,10 @@ def _norm_rope_preloaded(x, cos, sin, weight, eps):
 
 @triton.jit
 def _to_dst_dtype(x, dst, scale):
-    """Round to BF16 like the unfused path, then scale for an FP8 destination."""
+    """Keep FP16 outputs in FP16. Round to BF16 before scaling for FP8."""
     out_ty = dst.dtype.element_ty
+    if out_ty == tl.float16:
+        return x.to(tl.float16)
     x = x.to(tl.bfloat16)
     if out_ty == tl.float8e4nv:
         x = x.to(tl.float32) / scale
@@ -226,8 +228,8 @@ def _qsa_prepare_kernel(
         y = x * inv_rms * w
         x1 = tl.load(src + rot).to(tl.float32)
         x2 = tl.load(src + HALF + rot).to(tl.float32)
-        x1 = (x1 * inv_rms * w1).to(tl.bfloat16).to(tl.float32)
-        x2 = (x2 * inv_rms * w2).to(tl.bfloat16).to(tl.float32)
+        x1 = (x1 * inv_rms * w1).to(main_qkv_ptr.dtype.element_ty).to(tl.float32)
+        x2 = (x2 * inv_rms * w2).to(main_qkv_ptr.dtype.element_ty).to(tl.float32)
         o1 = x1 * cos - x2 * sin
         o2 = x2 * cos + x1 * sin
         if is_k:
@@ -404,9 +406,11 @@ def _qsa_prepare_kernel(
                 mask=valid & source_valid[:, None],
                 other=0.0,
             ).to(tl.float32)
-            # Match the unfused path's BF16 pooled tensor before RMSNorm.
+            # Match the unfused path's pooled tensor dtype before RMSNorm.
             pooled = (
-                (tl.sum(source, axis=0) / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
+                (tl.sum(source, axis=0) / COMPRESS_RATIO)
+                .to(k_ptr.dtype.element_ty)
+                .to(tl.float32)
             )
 
             first_position = end_position - (COMPRESS_RATIO - 1)
